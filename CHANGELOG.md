@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to `agy-plugin-kit` will be documented in this file.
+
+## [1.0.0] - 2026-12-26
+
+### Added
+- `agy-plugin-kit/io`: Atomic JSON read/write with corrupt backup, `0700`/`0600` permissions, size-rotating JSONL append, reverse chunked JSONL tail reader with predicate filtering, and cross-process `O_EXCL` file lock (`withFileLock`).
+- `agy-plugin-kit/vault`: AES-256-GCM + AAD credential vault (`FileSecretVault`) with race-free `wx` master key creation, plus strengthened `scrypt-v2` encrypted export/import bundles.
+- `agy-plugin-kit/redact`: Secret redaction for GitHub/npm/AWS/API tokens, HTTP Authorization headers, embedded URL credentials, SQL/shell passwords, PEM keys, and home paths.
+- `agy-plugin-kit/audit`: Redacted, size-rotating `RotatingAuditLog` with reverse chunked filtered reads.
+- `agy-plugin-kit/guard`: One-time SHA-256 scope-bound `ChallengeStore` with `timingSafeEqual` verification and bounded capacity.
+- `agy-plugin-kit/mcp`: CLI flag parser, `realpath`-aware `normalizeProjectKey`, `matchDeepestAncestorKey`, TTL-cached `createRootsResolver`, `resolveModelProjectPath`, mtime-cached `createAppHtmlReader`, UTF-8 safe `truncateUtf8`, and `setupGracefulShutdown`.
+- `agy-plugin-kit/cli`: Cross-platform atomic plugin CLI (`install`/`uninstall`/`status`/`serve`) with Windows Node 22+ `shell: true` fix, staging swap with rollback, and lockfile preservation.
+- `agy-plugin-kit/bridge`: Browser-only SEP-1865 MCP App bridge (`AgyAppBridge`) with retryable connect, accumulating multi-pill `updateModelContext` + Antigravity UI metadata, `sendChatMessage`, `openExternalUrl`, and `openAuxPane`.
+- Licensed under **MIT + No Capture License (MITNC-1.1)** (`SEE LICENSE IN LICENSE`).
