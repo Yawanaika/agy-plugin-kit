@@ -2,6 +2,13 @@
 
 All notable changes to `agy-plugin-kit` will be documented in this file.
 
+## [1.1.1] - 2026-12-26
+
+### Fixed
+- **CI / Packaging**: Regenerated clean `package-lock.json` compatible with both npm 10 (Node 22) and npm 11, fixing `npm ci` `Invalid Version` failures.
+- **Release Workflow**: Made GitHub Release creation and npm publish steps idempotent across reruns.
+- **Tests**: Switched `createRootsResolver` test URI to `pathToFileURL` for cross-platform Windows compatibility.
+
 ## [1.0.0] - 2026-12-26
 
 ### Added
