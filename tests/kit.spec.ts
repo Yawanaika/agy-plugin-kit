@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   appendJsonl,
@@ -229,12 +230,13 @@ describe('mcp helpers', () => {
 
   it('caches roots with TTL and avoids repeated RPC calls', async () => {
     let calls = 0;
+    const sampleUri = pathToFileURL(path.resolve('/tmp/my-proj')).href;
     const resolver = createRootsResolver(
       {
         getClientCapabilities: () => ({ roots: {} }),
         listRoots: async () => {
           calls += 1;
-          return { roots: [{ uri: 'file:///tmp/my-proj' }] };
+          return { roots: [{ uri: sampleUri }] };
         },
       },
       { ttlMs: 5000 },
@@ -243,6 +245,7 @@ describe('mcp helpers', () => {
     const r1 = await resolver.getRoots();
     const r2 = await resolver.getRoots();
     expect(calls).toBe(1);
+    expect(r1).toHaveLength(1);
     expect(r1).toEqual(r2);
 
     resolver.invalidate();

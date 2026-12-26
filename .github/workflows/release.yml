@@ -27,6 +27,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "GitHub release ${GITHUB_REF_NAME} already exists; skipping."
+            exit 0
+          fi
           gh release create "${GITHUB_REF_NAME}" --title "agy-plugin-kit ${GITHUB_REF_NAME}" --generate-notes
       - name: Publish to npm
         env:
@@ -34,6 +38,11 @@ jobs:
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "NPM_TOKEN not configured; skipping npm publish."
+            exit 0
+          fi
+          VER="${GITHUB_REF_NAME#v}"
+          if npm view "agy-plugin-kit@${VER}" version >/dev/null 2>&1; then
+            echo "agy-plugin-kit@${VER} is already published on npm; skipping publish."
             exit 0
           fi
           npm publish --access public --provenance
