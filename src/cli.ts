@@ -313,3 +313,122 @@ Next step:
     process.exit(1);
   }
 }
+
+export interface VersionAlignmentOptions {
+  /** Package root directory (defaults to `process.cwd()`). */
+  rootDir?: string;
+  /** Optional git tag (e.g. `v1.2.0` or `1.2.0`) that must match `package.json`. */
+  expectedTag?: string;
+  /**
+   * Whether `plugin.json` is required and must match `package.json`.
+   * Defaults to `true` when `plugin.json` exists in `rootDir`, or `false` if omitted and absent.
+   */
+  requirePluginJson?: boolean;
+  /** Whether to check `package-lock.json` when present (default `true`). */
+  checkLockfile?: boolean;
+}
+
+export interface VersionAlignmentResult {
+  ok: boolean;
+  version: string | null;
+  files: {
+    packageJson: string | null;
+    pluginJson: string | null;
+    lockfileRoot: string | null;
+    lockfileSelf: string | null;
+  };
+  errors: string[];
+}
+
+/**
+ * Validate that `package.json`, `plugin.json` (when present/required), `package-lock.json`,
+ * and an optional release tag all declare the exact same SemVer version string.
+ */
+export function checkVersionAlignment(options?: VersionAlignmentOptions): VersionAlignmentResult {
+  const rootDir = path.resolve(options?.rootDir ?? process.cwd());
+  const errors: string[] = [];
+  const files: VersionAlignmentResult['files'] = {
+    packageJson: null,
+    pluginJson: null,
+    lockfileRoot: null,
+    lockfileSelf: null,
+  };
+
+  const pkgPath = path.join(rootDir, 'package.json');
+  if (!fs.existsSync(pkgPath)) {
+    errors.push(`Missing package.json at ${pkgPath}`);
+  } else {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    if (typeof pkg.version !== 'string' || pkg.version.trim() === '') {
+      errors.push('package.json is missing a valid string "version" field');
+    } else {
+      files.packageJson = pkg.version.trim();
+    }
+  }
+
+  const pluginPath = path.join(rootDir, 'plugin.json');
+  const pluginExists = fs.existsSync(pluginPath);
+  const requirePlugin = options?.requirePluginJson ?? pluginExists;
+  if (requirePlugin) {
+    if (!pluginExists) {
+      errors.push(`Missing plugin.json at ${pluginPath}`);
+    } else {
+      const plugin = JSON.parse(fs.readFileSync(pluginPath, 'utf8')) as { version?: unknown };
+      if (typeof plugin.version !== 'string' || plugin.version.trim() === '') {
+        errors.push('plugin.json is missing a valid string "version" field');
+      } else {
+        files.pluginJson = plugin.version.trim();
+      }
+    }
+  }
+
+  if (options?.checkLockfile !== false) {
+    const lockPath = path.join(rootDir, 'package-lock.json');
+    if (fs.existsSync(lockPath)) {
+      const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as {
+        version?: unknown;
+        packages?: Record<string, { version?: unknown }>;
+      };
+      if (typeof lock.version === 'string') files.lockfileRoot = lock.version.trim();
+      const selfVer = lock.packages?.['']?.version;
+      if (typeof selfVer === 'string') files.lockfileSelf = selfVer.trim();
+    }
+  }
+
+  const target = files.packageJson;
+  if (target) {
+    if (files.pluginJson !== null && files.pluginJson !== target) {
+      errors.push(`plugin.json version (${files.pluginJson}) does not match package.json (${target})`);
+    }
+    if (files.lockfileRoot !== null && files.lockfileRoot !== target) {
+      errors.push(`package-lock.json version (${files.lockfileRoot}) does not match package.json (${target})`);
+    }
+    if (files.lockfileSelf !== null && files.lockfileSelf !== target) {
+      errors.push(`package-lock.json packages[""].version (${files.lockfileSelf}) does not match package.json (${target})`);
+    }
+    if (options?.expectedTag && options.expectedTag.trim() !== '') {
+      const normalizedTag = options.expectedTag.trim().replace(/^v/i, '');
+      if (normalizedTag !== target) {
+        errors.push(`Release tag (${options.expectedTag}) does not match package.json (${target})`);
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    version: target,
+    files,
+    errors,
+  };
+}
+
+/**
+ * CLI-friendly wrapper around `checkVersionAlignment` that prints mismatches and throws on failure.
+ */
+export function assertVersionAlignment(options?: VersionAlignmentOptions): VersionAlignmentResult {
+  const res = checkVersionAlignment(options);
+  if (!res.ok) {
+    throw new Error(`Version alignment failed:\n- ${res.errors.join('\n- ')}`);
+  }
+  return res;
+}

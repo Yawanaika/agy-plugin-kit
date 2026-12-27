@@ -8,10 +8,46 @@
  * - Graceful shutdown on SIGINT, SIGTERM, and stdio close/end
  */
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const GLOBAL_PROJECT_KEY = '*';
+
+export interface ResolvePluginDataDirOptions {
+  /** Explicit data directory (e.g. from CLI `--data-dir` or test fixture). Takes highest priority. */
+  dataDir?: string;
+  /** Optional environment variable name overriding the default path (e.g. `AGY_DBTOOL_DATA_DIR`). */
+  envVar?: string;
+  /** Override base `plugin_data` directory (defaults to `~/.gemini/antigravity/plugin_data`). */
+  baseDir?: string;
+}
+
+/**
+ * Resolve a plugin's persistent data directory using the standard AGY 3-tier precedence:
+ * 1. Explicit `options.dataDir`
+ * 2. Environment variable `process.env[options.envVar]`
+ * 3. `~/.gemini/antigravity/plugin_data/<pluginName>`
+ */
+export function resolvePluginDataDir(pluginName: string, options?: ResolvePluginDataDirOptions): string {
+  const explicit = options?.dataDir?.trim();
+  if (explicit) return path.resolve(explicit);
+  if (options?.envVar) {
+    const fromEnv = process.env[options.envVar]?.trim();
+    if (fromEnv) return path.resolve(fromEnv);
+  }
+  const base = options?.baseDir?.trim()
+    ? path.resolve(options.baseDir.trim())
+    : path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data');
+  return path.join(base, pluginName);
+}
+
+/**
+ * Resolve the default Antigravity plugins installation root (`~/.gemini/config/plugins`).
+ */
+export function resolveDefaultPluginsDir(homeDir?: string): string {
+  return path.join(homeDir ?? os.homedir(), '.gemini', 'config', 'plugins');
+}
 
 export function parseCliFlag(argv: readonly string[], flag: string): string | undefined {
   for (let i = 0; i < argv.length; i += 1) {

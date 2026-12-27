@@ -10,7 +10,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { chmodBestEffort, ensureDir, FILE_MODE } from './io.js';
+import { chmodBestEffort, ensureDir, FILE_MODE, readJson, writeJsonAtomic } from './io.js';
 
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
@@ -243,5 +243,156 @@ export function decryptExportBundle<T = unknown>(
     return JSON.parse(plain) as T;
   } catch (err) {
     throw new Error('Failed to decrypt export bundle (wrong passphrase or corrupted file)', { cause: err });
+  }
+}
+
+/**
+ * Encrypt every defined string field in a flat record into a `SecretEnvelope`,
+ * binding each field to its own AAD context string.
+ */
+export function encryptFieldMap(
+  vault: SecretVault,
+  fields: Record<string, string | undefined>,
+  contextForField: (field: string) => string,
+): Record<string, SecretEnvelope> {
+  const out: Record<string, SecretEnvelope> = {};
+  for (const [field, val] of Object.entries(fields)) {
+    if (typeof val === 'string') {
+      out[field] = vault.encrypt(val, contextForField(field));
+    }
+  }
+  return out;
+}
+
+/**
+ * Decrypt a map of `SecretEnvelope` values while transparently accepting legacy plaintext strings.
+ */
+export function decryptFieldMap(
+  vault: SecretVault,
+  rawFields: Record<string, unknown>,
+  contextForField: (field: string) => string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [field, val] of Object.entries(rawFields)) {
+    if (isSecretEnvelope(val)) {
+      out[field] = vault.decrypt(val, contextForField(field));
+    } else if (typeof val === 'string') {
+      out[field] = val;
+    }
+  }
+  return out;
+}
+
+export interface EncryptedSecretMapStoreOptions {
+  /** AAD prefix bound to every stored field as `<aadPrefix>:<recordId>:<field>`. */
+  aadPrefix: string;
+  /** Optional custom SecretVault implementation (defaults to `FileSecretVault`). */
+  vault?: SecretVault;
+  /** Optional master key env var name passed to default `FileSecretVault`. */
+  envKeyName?: string;
+  /** Override filename when constructor receives a directory path (default `'secrets.json'`). */
+  fileName?: string;
+  /** File mode for the secrets file (default `0o600`). */
+  fileMode?: number;
+}
+
+type StoredSecretValue = string | SecretEnvelope | undefined;
+type StoredSecretEntry = Record<string, StoredSecretValue>;
+
+interface EncryptedSecretMapFile {
+  version?: 2;
+  secrets: Record<string, StoredSecretEntry>;
+}
+
+/**
+ * Persistent AES-256-GCM encrypted map of per-record secret fields (`secrets.json`, mode `0600`).
+ *
+ * - Each field is bound to AAD `<aadPrefix>:<recordId>:<field>`.
+ * - Legacy plaintext string values are transparently readable via `get()` and automatically
+ *   upgraded to `SecretEnvelope` on the next write.
+ */
+export class EncryptedSecretMapStore<
+  TEntry extends Record<string, string | undefined> = Record<string, string | undefined>,
+> {
+  readonly filePath: string;
+  private readonly vault: SecretVault;
+  private readonly aadPrefix: string;
+  private readonly fileMode: number;
+
+  constructor(dirOrFile: string, options: EncryptedSecretMapStoreOptions) {
+    const isFile = dirOrFile.toLowerCase().endsWith('.json');
+    this.filePath = isFile ? dirOrFile : path.join(dirOrFile, options.fileName ?? 'secrets.json');
+    const vaultDir = isFile ? path.dirname(dirOrFile) : dirOrFile;
+    this.vault = options.vault ?? new FileSecretVault(vaultDir, { envKeyName: options.envKeyName });
+    this.aadPrefix = options.aadPrefix;
+    this.fileMode = options.fileMode ?? FILE_MODE;
+  }
+
+  private aadContext(id: string, field: string): string {
+    return `${this.aadPrefix}:${id}:${field}`;
+  }
+
+  private loadRaw(): EncryptedSecretMapFile {
+    const data = readJson<EncryptedSecretMapFile>(this.filePath, { version: 2, secrets: {} });
+    if (!data || typeof data !== 'object' || typeof data.secrets !== 'object' || data.secrets === null) {
+      return { version: 2, secrets: {} };
+    }
+    return { version: 2, secrets: data.secrets };
+  }
+
+  private saveEncrypted(data: EncryptedSecretMapFile): void {
+    const encrypted: Record<string, StoredSecretEntry> = {};
+    for (const [id, entry] of Object.entries(data.secrets)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const outEntry: StoredSecretEntry = {};
+      for (const [field, val] of Object.entries(entry)) {
+        if (val === undefined) continue;
+        if (isSecretEnvelope(val)) {
+          outEntry[field] = val;
+        } else if (typeof val === 'string') {
+          outEntry[field] = this.vault.encrypt(val, this.aadContext(id, field));
+        }
+      }
+      if (Object.keys(outEntry).length > 0) {
+        encrypted[id] = outEntry;
+      }
+    }
+    writeJsonAtomic(this.filePath, { version: 2, secrets: encrypted }, this.fileMode);
+  }
+
+  listIds(): string[] {
+    return Object.keys(this.loadRaw().secrets).sort();
+  }
+
+  get(id: string): TEntry | undefined {
+    const raw = this.loadRaw().secrets[id];
+    if (!raw || typeof raw !== 'object') return undefined;
+    const out = decryptFieldMap(this.vault, raw, (field) => this.aadContext(id, field));
+    return Object.keys(out).length > 0 ? (out as TEntry) : undefined;
+  }
+
+  set(id: string, patch: Partial<TEntry>): void {
+    const data = this.loadRaw();
+    const existing: StoredSecretEntry = { ...(data.secrets[id] ?? {}) };
+    for (const [field, val] of Object.entries(patch)) {
+      if (val === undefined) {
+        delete existing[field];
+      } else if (typeof val === 'string') {
+        existing[field] = this.vault.encrypt(val, this.aadContext(id, field));
+      }
+    }
+    if (Object.keys(existing).length === 0) {
+      delete data.secrets[id];
+    } else {
+      data.secrets[id] = existing;
+    }
+    this.saveEncrypted(data);
+  }
+
+  delete(id: string): void {
+    const data = this.loadRaw();
+    if (!(id in data.secrets)) return;
+    delete data.secrets[id];
+    this.saveEncrypted(data);
   }
 }

@@ -36,7 +36,16 @@ export interface ChallengeStoreOptions {
   sweepIntervalMs?: number;
   /** Clock provider for deterministic testing. */
   now?: () => number;
+  /**
+   * When true, a challenge issued with an empty `scopeKey` (`''`) matches any `scopeKey` on consume.
+   * Defaults to `false` (strict exact scope equality).
+   */
+  matchEmptyScope?: boolean;
 }
+
+export type ChallengeConsumeResult<TMeta = unknown> =
+  | { ok: true; meta?: TMeta }
+  | { ok: false };
 
 export class ChallengeStore<TMeta = unknown> {
   private readonly ttlMs: number;
@@ -44,6 +53,7 @@ export class ChallengeStore<TMeta = unknown> {
   private readonly prefix: string;
   private readonly idBytes: number;
   private readonly nowFn: () => number;
+  private readonly matchEmptyScope: boolean;
   private readonly map = new Map<string, StoredChallenge<TMeta>>();
   private readonly timer: ReturnType<typeof setInterval> | undefined;
   private disposed = false;
@@ -54,6 +64,7 @@ export class ChallengeStore<TMeta = unknown> {
     this.prefix = options?.prefix ?? 'ch_';
     this.idBytes = Math.max(8, options?.idBytes ?? 12);
     this.nowFn = options?.now ?? (() => Date.now());
+    this.matchEmptyScope = options?.matchEmptyScope === true;
 
     const interval = options?.sweepIntervalMs ?? 60_000;
     if (interval > 0) {
@@ -92,17 +103,27 @@ export class ChallengeStore<TMeta = unknown> {
   }
 
   /**
+   * Consume a one-time challenge and return its attached metadata when valid.
+   * Always removes expired or mismatched entries on verification attempt to prevent brute-force guessing.
+   */
+  consumeWithMeta(id: string | undefined, payload: string, scopeKey = ''): ChallengeConsumeResult<TMeta> {
+    if (!id) return { ok: false };
+    const found = this.map.get(id);
+    if (!found) return { ok: false };
+    this.map.delete(id);
+    if (this.nowFn() > found.expiresAt) return { ok: false };
+    const scopeMatches = found.scopeKey === scopeKey || (this.matchEmptyScope && found.scopeKey === '');
+    if (!scopeMatches) return { ok: false };
+    if (!timingSafeHexEqual(found.hash, sha256Hex(payload))) return { ok: false };
+    return found.meta !== undefined ? { ok: true, meta: found.meta } : { ok: true };
+  }
+
+  /**
    * Consume a one-time challenge.
    * Always removes expired or mismatched entries on verification attempt to prevent brute-force guessing.
    */
   consume(id: string | undefined, payload: string, scopeKey = ''): boolean {
-    if (!id) return false;
-    const found = this.map.get(id);
-    if (!found) return false;
-    this.map.delete(id);
-    if (this.nowFn() > found.expiresAt) return false;
-    if (found.scopeKey !== scopeKey) return false;
-    return timingSafeHexEqual(found.hash, sha256Hex(payload));
+    return this.consumeWithMeta(id, payload, scopeKey).ok;
   }
 
   sweep(): void {

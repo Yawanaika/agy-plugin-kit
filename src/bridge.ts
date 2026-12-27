@@ -23,12 +23,14 @@ export interface BridgeRpcResult<T = unknown> {
   data?: T;
   code?: string;
   error?: string;
+  needConfirmation?: boolean;
   challengeId?: string;
   statement?: string;
   reason?: string;
   danger?: string;
   expiresAt?: string;
   challenge?: Record<string, unknown>;
+  details?: Record<string, unknown>;
 }
 
 export interface BridgeContextItem {

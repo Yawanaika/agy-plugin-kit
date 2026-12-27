@@ -7,5 +7,7 @@ export * from './vault.js';
 export * from './redact.js';
 export * from './audit.js';
 export * from './guard.js';
+export * from './grants.js';
+export * from './state.js';
 export * from './mcp.js';
 export * from './cli.js';

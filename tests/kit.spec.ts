@@ -6,21 +6,33 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   appendJsonl,
   ChallengeStore,
+  checkVersionAlignment,
   createAppHtmlReader,
   createRootsResolver,
   decryptExportBundle,
+  decryptFieldMap,
+  EncryptedSecretMapStore,
   encryptExportBundle,
+  encryptFieldMap,
   FileSecretVault,
   GLOBAL_PROJECT_KEY,
   isSecretEnvelope,
+  JsonStateStore,
   matchDeepestAncestorKey,
   normalizeProjectKey,
   parseCliFlag,
+  PolicyGrantStore,
+  ProjectConfigStore,
   readJson,
   readJsonlTail,
   redactText,
+  resolveDefaultPluginsDir,
   resolveModelProjectPath,
+  resolvePluginDataDir,
+  ResourceGrantStore,
   RotatingAuditLog,
+  runPluginCli,
+  setupGracefulShutdown,
   truncateUtf8,
   withFileLock,
   writeJsonAtomic,
@@ -271,5 +283,278 @@ describe('mcp helpers', () => {
     expect(res.truncated).toBe(true);
     expect(res.text).toBe('你好');
     expect(res.text).not.toContain('\uFFFD');
+  });
+
+  it('resolves plugin data dir with explicit > env > default precedence', () => {
+    const dir = mkTmp();
+    const envName = 'AGY_TEST_PLUGIN_DATA_DIR_XYZ';
+    try {
+      process.env[envName] = path.join(dir, 'from-env');
+      expect(resolvePluginDataDir('demo', { dataDir: path.join(dir, 'explicit'), envVar: envName })).toBe(
+        path.resolve(dir, 'explicit'),
+      );
+      expect(resolvePluginDataDir('demo', { envVar: envName })).toBe(path.resolve(dir, 'from-env'));
+      delete process.env[envName];
+      expect(resolvePluginDataDir('demo', { envVar: envName, baseDir: dir })).toBe(path.join(dir, 'demo'));
+      expect(resolveDefaultPluginsDir(dir)).toBe(path.join(dir, '.gemini', 'config', 'plugins'));
+    } finally {
+      delete process.env[envName];
+    }
+  });
+});
+
+describe('grants', () => {
+  it('resolves PolicyGrantStore deepest ancestor, wildcard, global, and prod restriction', () => {
+    const dir = mkTmp();
+    const store = new PolicyGrantStore(dir);
+    expect(store.effectiveGrant('/work/app', 'staging')).toBe('ro');
+    expect(store.effectiveGrant('/work/app', 'prod-db', { environment: 'prod' })).toBe('none');
+
+    store.setGrant('/work', '*', 'ro');
+    store.setGrant('/work', 'api', 'rw');
+    store.setGrant('/work/app', 'api', 'deny');
+    store.setGrant('*', 'prod-db', 'ro');
+
+    expect(store.effectiveGrant('/work/app/sub', 'api')).toBe('none');
+    expect(store.effectiveGrant('/work/other', 'api')).toBe('rw');
+    expect(store.effectiveGrant('/work/other', 'db')).toBe('ro');
+    expect(store.effectiveGrant('/unrelated', 'prod-db', { environment: 'production' })).toBe('ro');
+
+    store.removeGrant('/work/app', 'api');
+    expect(store.effectiveGrant('/work/app/sub', 'api')).toBe('rw');
+  });
+
+  it('resolves ResourceGrantStore per-resource deepest ancestor without sibling masking', () => {
+    const dir = mkTmp();
+    const store = new ResourceGrantStore(dir, { idField: 'connId' });
+    store.grant('*', 'shared', 'ro');
+    store.grant('/repo', 'db1', 'rw');
+    store.grant('/repo/sub', 'db2', 'ro');
+
+    // Child grant for db2 must NOT mask parent grant for db1
+    expect(store.check('/repo/sub/pkg', 'db1')).toBe('rw');
+    expect(store.check('/repo/sub/pkg', 'db2')).toBe('ro');
+    expect(store.check('/repo/sub/pkg', 'shared')).toBe('ro');
+    expect(store.check('/repo/sub/pkg', 'missing')).toBeUndefined();
+
+    const effective = store.grantsFor('/repo/sub');
+    expect(effective.find((g) => g.connId === 'db1')).toEqual({ connId: 'db1', mode: 'rw', scope: 'project' });
+    expect(effective.find((g) => g.connId === 'shared')).toEqual({ connId: 'shared', mode: 'ro', scope: 'global' });
+
+    store.removeResource('db1');
+    expect(store.check('/repo/sub', 'db1')).toBeUndefined();
+  });
+});
+
+describe('state', () => {
+  it('persists JsonStateStore with sanitize, merge, and beforeSave hooks', () => {
+    const dir = mkTmp();
+    const store = new JsonStateStore<{ lang: 'zh' | 'en'; items: string[] }>(path.join(dir, 'ui-state.json'), {
+      defaults: () => ({ lang: 'zh', items: [] }),
+      sanitize: (raw) => ({
+        lang: raw.lang === 'en' ? 'en' : 'zh',
+        items: Array.isArray(raw.items) ? raw.items.slice(0, 2) : [],
+      }),
+      beforeSave: (next) => ({ ...next, items: next.items.slice(0, 2) }),
+    });
+
+    expect(store.get()).toEqual({ lang: 'zh', items: [] });
+    store.patch({ lang: 'en', items: ['a', 'b', 'c'] });
+    expect(store.get()).toEqual({ lang: 'en', items: ['a', 'b'] });
+    store.update((cur) => ({ ...cur, items: ['x', ...cur.items] }));
+    expect(store.get()).toEqual({ lang: 'en', items: ['x', 'a'] });
+  });
+
+  it('persists ProjectConfigStore keyed by normalized project path', () => {
+    const dir = mkTmp();
+    const store = new ProjectConfigStore<{ batchSize: number; mode: string }>(dir, {
+      fileName: 'transfer-config.json',
+      defaults: () => ({ batchSize: 1000, mode: 'insert' }),
+    });
+
+    expect(store.get('/proj/a')).toEqual({ batchSize: 1000, mode: 'insert' });
+    store.patch('/proj/a/', { batchSize: 500 });
+    expect(store.get('/proj/a')).toEqual({ batchSize: 500, mode: 'insert' });
+    expect(store.listProjects()).toEqual([normalizeProjectKey('/proj/a')]);
+    expect(store.delete('/proj/a')).toBe(true);
+    expect(store.get('/proj/a')).toEqual({ batchSize: 1000, mode: 'insert' });
+  });
+});
+
+describe('vault map & guard meta & cli alignment', () => {
+  it('encrypts/decrypts field maps and migrates legacy plaintext in EncryptedSecretMapStore', () => {
+    const dir = mkTmp();
+    const file = path.join(dir, 'secrets.json');
+    // Write legacy plaintext file
+    writeJsonAtomic(file, { secrets: { legacy: { password: 'old-plain-password' } } });
+
+    const store = new EncryptedSecretMapStore<{ password?: string; token?: string }>(dir, {
+      aadPrefix: 'test-plugin',
+    });
+    expect(store.get('legacy')).toEqual({ password: 'old-plain-password' });
+
+    store.set('fresh', { password: 'secret-1', token: 'tok-2' });
+    expect(store.get('fresh')).toEqual({ password: 'secret-1', token: 'tok-2' });
+    expect(store.get('legacy')).toEqual({ password: 'old-plain-password' });
+
+    // Legacy entry must now be encrypted on disk
+    const rawOnDisk = JSON.parse(fs.readFileSync(file, 'utf8')) as { secrets: Record<string, Record<string, unknown>> };
+    expect(isSecretEnvelope(rawOnDisk.secrets.legacy.password)).toBe(true);
+    expect(isSecretEnvelope(rawOnDisk.secrets.fresh.password)).toBe(true);
+
+    const vault = new FileSecretVault(dir);
+    const enc = encryptFieldMap(vault, { a: '1', b: undefined }, (f) => `ctx:${f}`);
+    expect(Object.keys(enc)).toEqual(['a']);
+    expect(decryptFieldMap(vault, { ...enc, legacy: 'plain' }, (f) => `ctx:${f}`)).toEqual({ a: '1', legacy: 'plain' });
+  });
+
+  it('returns metadata from ChallengeStore.consumeWithMeta and honors matchEmptyScope', () => {
+    const store = new ChallengeStore<{ digest: string }>({ matchEmptyScope: true, sweepIntervalMs: 0 });
+    const c1 = store.issue('payload-1', 'scope-a', { digest: 'abc' });
+    expect(store.consumeWithMeta(c1.id, 'payload-1', 'scope-a')).toEqual({ ok: true, meta: { digest: 'abc' } });
+    expect(store.consumeWithMeta(c1.id, 'payload-1', 'scope-a')).toEqual({ ok: false });
+
+    const c2 = store.issue('payload-2', '');
+    expect(store.consumeWithMeta(c2.id, 'payload-2', 'any-scope')).toEqual({ ok: true });
+  });
+
+  it('validates version alignment across package.json, plugin.json, lockfile, and tag', () => {
+    const dir = mkTmp();
+    writeJsonAtomic(path.join(dir, 'package.json'), { name: 'demo', version: '1.2.0' });
+    writeJsonAtomic(path.join(dir, 'plugin.json'), { name: 'demo', version: '1.2.0' });
+    writeJsonAtomic(path.join(dir, 'package-lock.json'), {
+      name: 'demo',
+      version: '1.2.0',
+      packages: { '': { version: '1.2.0' } },
+    });
+    expect(checkVersionAlignment({ rootDir: dir, expectedTag: 'v1.2.0' }).ok).toBe(true);
+    expect(checkVersionAlignment({ rootDir: dir, expectedTag: 'v1.2.1' }).ok).toBe(false);
+
+    writeJsonAtomic(path.join(dir, 'plugin.json'), { name: 'demo', version: '1.1.0' });
+    const bad = checkVersionAlignment({ rootDir: dir });
+    expect(bad.ok).toBe(false);
+    expect(bad.errors[0]).toContain('plugin.json');
+  });
+
+  it('rejects withFileLock when lock is actively held by live PID beyond timeout', async () => {
+    const dir = mkTmp();
+    const target = path.join(dir, 'state.json');
+    let releaseOuter!: () => void;
+    const outerHeld = new Promise<void>((r) => {
+      releaseOuter = r;
+    });
+    let acquiredOuter!: () => void;
+    const outerReady = new Promise<void>((r) => {
+      acquiredOuter = r;
+    });
+
+    const p1 = withFileLock(
+      target,
+      async () => {
+        acquiredOuter();
+        await outerHeld;
+        return 'first';
+      },
+      { timeoutMs: 2000, staleMs: 60_000 },
+    );
+
+    await outerReady;
+    await expect(
+      withFileLock(target, () => 'second', { timeoutMs: 120, retryMs: 20, staleMs: 60_000 }),
+    ).rejects.toThrow(/lock/i);
+
+    releaseOuter();
+    expect(await p1).toBe('first');
+  });
+
+  it('escapes HTML special chars in fallback app HTML and handles missing roots capability', async () => {
+    const dir = mkTmp();
+    const evilPath = path.join(dir, '<img src=x>', 'index.html');
+    const envVar = 'AGY_TEST_HTML_OVERRIDE_XYZ';
+    const overrideHtml = path.join(dir, 'override.html');
+    fs.writeFileSync(overrideHtml, '<html>override</html>', 'utf8');
+    try {
+      const reader = createAppHtmlReader(evilPath, envVar, 'Test <App>');
+      const fallback = reader();
+      expect(fallback).not.toContain('<img src=x>');
+      expect(fallback).toContain('&lt;App&gt;');
+
+      process.env[envVar] = overrideHtml;
+      expect(reader()).toBe('<html>override</html>');
+    } finally {
+      delete process.env[envVar];
+    }
+
+    const noRootsResolver = createRootsResolver({
+      getClientCapabilities: () => ({}),
+      listRoots: async () => {
+        throw new Error('should not be called');
+      },
+    });
+    expect(await noRootsResolver.getRoots()).toEqual([]);
+
+    const timeoutResolver = createRootsResolver(
+      {
+        getClientCapabilities: () => ({ roots: {} }),
+        listRoots: () => new Promise(() => {}),
+      },
+      { timeoutMs: 50 },
+    );
+    expect(await timeoutResolver.getRoots()).toEqual([]);
+  });
+
+  it('runs setupGracefulShutdown disposer idempotently once', async () => {
+    let calls = 0;
+    const unregister = setupGracefulShutdown(
+      async () => {
+        calls += 1;
+      },
+      { exitProcess: false, timeoutMs: 500 },
+    );
+    process.emit('SIGTERM', 'SIGTERM');
+    process.emit('SIGINT', 'SIGINT');
+    await new Promise((r) => setTimeout(r, 30));
+    unregister();
+    expect(calls).toBe(1);
+  });
+
+  it('supports runPluginCli atomic install --no-deps, status, --link, and uninstall', () => {
+    const dir = mkTmp();
+    const pkgRoot = path.join(dir, 'pkg');
+    const targetDir = path.join(dir, 'plugins', 'demo-plugin');
+    fs.mkdirSync(path.join(pkgRoot, 'dist', 'mcp'), { recursive: true });
+    fs.mkdirSync(path.join(pkgRoot, 'dist', 'app'), { recursive: true });
+    writeJsonAtomic(path.join(pkgRoot, 'package.json'), { name: 'demo-plugin', version: '1.2.0' });
+    writeJsonAtomic(path.join(pkgRoot, 'plugin.json'), { name: 'demo-plugin', version: '1.2.0' });
+    fs.writeFileSync(path.join(pkgRoot, 'dist', 'mcp', 'server.js'), '// server', 'utf8');
+    fs.writeFileSync(path.join(pkgRoot, 'dist', 'app', 'index.html'), '<html>ok</html>', 'utf8');
+
+    const cfg = {
+      pluginName: 'demo-plugin',
+      displayName: 'Demo Plugin',
+      tagline: 'Test plugin',
+      pkgRoot,
+      bundleEntries: ['dist', 'plugin.json', 'package.json'],
+    };
+
+    runPluginCli(cfg, ['install', '--no-deps', '--target', targetDir]);
+    expect(fs.existsSync(path.join(targetDir, 'dist', 'mcp', 'server.js'))).toBe(true);
+    expect(fs.existsSync(path.join(targetDir, 'plugin.json'))).toBe(true);
+
+    // Re-install atomically swaps over existing directory
+    fs.writeFileSync(path.join(pkgRoot, 'dist', 'app', 'index.html'), '<html>v2</html>', 'utf8');
+    runPluginCli(cfg, ['install', '--no-deps', '--target', targetDir]);
+    expect(fs.readFileSync(path.join(targetDir, 'dist', 'app', 'index.html'), 'utf8')).toBe('<html>v2</html>');
+
+    // Status & uninstall work cleanly
+    runPluginCli(cfg, ['status', '--target', targetDir]);
+    runPluginCli(cfg, ['uninstall', '--target', targetDir]);
+    expect(fs.existsSync(targetDir)).toBe(false);
+
+    // Link mode creates symlink / junction
+    runPluginCli(cfg, ['install', '--link', '--target', targetDir]);
+    expect(fs.lstatSync(targetDir).isSymbolicLink()).toBe(true);
+    runPluginCli(cfg, ['uninstall', '--target', targetDir]);
+    expect(fs.existsSync(targetDir)).toBe(false);
   });
 });
