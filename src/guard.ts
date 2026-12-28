@@ -59,14 +59,21 @@ export class ChallengeStore<TMeta = unknown> {
   private disposed = false;
 
   constructor(options?: ChallengeStoreOptions) {
-    this.ttlMs = options?.ttlMs ?? 5 * 60_000;
-    this.maxEntries = Math.max(16, options?.maxEntries ?? 1024);
+    const rawTtl = options?.ttlMs;
+    this.ttlMs = typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl >= 0 ? rawTtl : 5 * 60_000;
+    const rawMax = options?.maxEntries;
+    this.maxEntries =
+      typeof rawMax === 'number' && Number.isFinite(rawMax) ? Math.max(16, Math.floor(rawMax)) : 1024;
     this.prefix = options?.prefix ?? 'ch_';
-    this.idBytes = Math.max(8, options?.idBytes ?? 12);
+    const rawIdBytes = options?.idBytes;
+    this.idBytes =
+      typeof rawIdBytes === 'number' && Number.isFinite(rawIdBytes) ? Math.max(8, Math.floor(rawIdBytes)) : 12;
     this.nowFn = options?.now ?? (() => Date.now());
     this.matchEmptyScope = options?.matchEmptyScope === true;
 
-    const interval = options?.sweepIntervalMs ?? 60_000;
+    const rawInterval = options?.sweepIntervalMs;
+    const interval =
+      typeof rawInterval === 'number' && Number.isFinite(rawInterval) ? rawInterval : 60_000;
     if (interval > 0) {
       this.timer = setInterval(() => this.sweep(), interval);
       this.timer.unref?.();
@@ -99,7 +106,7 @@ export class ChallengeStore<TMeta = unknown> {
       ...(meta !== undefined ? { meta } : {}),
     };
     this.map.set(id, record);
-    return record;
+    return { ...record };
   }
 
   /**
@@ -111,7 +118,7 @@ export class ChallengeStore<TMeta = unknown> {
     const found = this.map.get(id);
     if (!found) return { ok: false };
     this.map.delete(id);
-    if (this.nowFn() > found.expiresAt) return { ok: false };
+    if (this.nowFn() >= found.expiresAt) return { ok: false };
     const scopeMatches = found.scopeKey === scopeKey || (this.matchEmptyScope && found.scopeKey === '');
     if (!scopeMatches) return { ok: false };
     if (!timingSafeHexEqual(found.hash, sha256Hex(payload))) return { ok: false };
@@ -129,7 +136,7 @@ export class ChallengeStore<TMeta = unknown> {
   sweep(): void {
     const now = this.nowFn();
     for (const [id, ch] of this.map) {
-      if (now > ch.expiresAt) {
+      if (now >= ch.expiresAt) {
         this.map.delete(id);
       }
     }

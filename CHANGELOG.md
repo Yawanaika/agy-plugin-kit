@@ -2,6 +2,21 @@
 
 All notable changes to `agy-plugin-kit` will be documented in this file.
 
+## [1.2.1] - 2026-12-28
+
+### Security & Bug Fixes
+- **`cli`**: Rejected empty `--target=` and flag-as-value `--target --link` arguments that previously resolved to `process.cwd()`, refused filesystem root / `$HOME` / source-overlap targets, switched atomic swaps to `renameWithWindowsRetry`, fixed `spawnNodeScript` signal forwarding, guarded `extraCommands` with `Object.hasOwn`, and made `checkVersionAlignment` handle corrupt JSON and missing lockfile versions gracefully.
+- **`grants` & `state`**: Eliminated `Object.prototype` lookup/pollution bypasses (`toString`/`constructor`/`__proto__`) using `Object.create(null)` and `Object.hasOwn`, trimmed `PolicyGrantStore.effectiveGrant` targets, normalized `ResourceGrantStore` and `ProjectConfigStore` keys uniformly, and validated `AccessMode` values on load.
+- **`mcp`**: Switched `normalizeProjectKey` to `realpathSync.native` with deepest-existing-ancestor canonicalization (fixing macOS casing and symlinked non-existent subpaths), defaulted `resolveModelProjectPath` to fail-closed (`trustRequestedWhenNoRoots: false`), added generation fencing and timeout retention to `createRootsResolver`, hardened `parseCliFlag`/`resolvePluginDataDir`/`truncateUtf8`/`isDirectEntrypoint`, and expanded case-insensitive `file://` URI handling.
+- **`io` & `audit`**: Restricted `.corrupt.*.bak` renaming in `readJson` to `SyntaxError` (with Windows transient retry on `EBUSY`/`EPERM`), fixed multi-byte UTF-8 corruption across chunk boundaries in `readJsonlTail`, added token ownership verification, dead-PID detection, atomic stale reaping, and heartbeat refresh to `withFileLock`, made `appendJsonl` rotation atomic, backfilled `RotatingAuditLog.tail()` from `.1` after rotation, and prevented UTF-16 surrogate pair splitting.
+- **`redact`**: Added coverage for password-only URLs (`redis://:pass@host`), prefixed secret env vars (`POSTGRES_PASSWORD=`, `OPENAI_API_KEY=`, `WEBDAV_PASSWORD=`), quoted/`=` `curl -u`, SQL `''`/escaped quotes, `mysql -p`, plain `AUTH`, and Windows home path variants.
+- **`vault`**: Eliminated 0-byte `.master.key` creation race via temp-file hardlinking, added `FileSecretVault.dispose()`, rejected unknown export bundle KDFs and `undefined` payloads, added non-blocking `encryptExportBundleAsync`/`decryptExportBundleAsync`, and prevented `:` AAD delimiter collisions in `EncryptedSecretMapStore`.
+- **`guard` & `bridge`**: Hardened `ChallengeStore` against non-finite options and returned defensive record copies; serialized `AgyAppBridge` context-pill mutations with rollback, validated JSON envelopes in `callTool`, closed failed `connect()` instances, added `disconnect()`, and applied `applyHostFonts`.
+
+### Added & Tooling
+- **`mcp` & `io` & `cli`**: Exported shared MCP helpers (`APP_MIME_TYPE`, `APP_ONLY_META`, `PluginError`, `readPackageVersion`, `createAppOk`, `createAppErr`, `createModelJsonResult`), exported `renameWithWindowsRetry`, and added headless plugin CLI support (`appHtmlRel: null`).
+- **Packaging & CI**: Removed unused `@modelcontextprotocol/sdk` peer dependency, added `tsconfig.test.json` to `typecheck`, and hardened `.github/workflows/release.yml` with tag alignment verification and prerelease dist-tag routing.
+
 ## [1.2.0] - 2026-12-27
 
 ### Added

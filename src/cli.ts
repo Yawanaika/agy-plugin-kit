@@ -12,6 +12,8 @@ import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { renameWithWindowsRetry } from './io.js';
+import { isSameOrSubpath, normalizeProjectKey } from './mcp.js';
 
 export interface PluginCliExtraCommand {
   usage: string;
@@ -32,18 +34,51 @@ export interface PluginCliConfig {
   bundleEntries: readonly string[];
   /** Relative path to built server entry (default `dist/mcp/server.js`). */
   serverEntryRel?: string;
-  /** Relative path to built MCP App HTML (default `dist/app/index.html`). */
-  appHtmlRel?: string;
+  /** Relative path to built MCP App HTML (default `dist/app/index.html`; pass `null` for headless plugins). */
+  appHtmlRel?: string | null;
   /** Optional extra subcommands (e.g. `web`, `sync` for agy-market). */
   extraCommands?: Record<string, PluginCliExtraCommand>;
 }
 
-function parseOption(args: readonly string[], flag: string): string | undefined {
+function parseOptionStrict(args: readonly string[], flag: string): { present: boolean; value?: string; error?: string } {
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === flag && args[i + 1]) return args[i + 1];
-    if (args[i]!.startsWith(`${flag}=`)) return args[i]!.slice(flag.length + 1);
+    const arg = args[i]!;
+    if (arg === flag) {
+      const next = args[i + 1];
+      if (!next || next.trim() === '' || next.startsWith('-')) {
+        return { present: true, error: `Option ${flag} requires a non-empty path value` };
+      }
+      return { present: true, value: next.trim() };
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      const val = arg.slice(flag.length + 1).trim();
+      if (val === '' || val.startsWith('-')) {
+        return { present: true, error: `Option ${flag} requires a non-empty path value` };
+      }
+      return { present: true, value: val };
+    }
   }
-  return undefined;
+  return { present: false };
+}
+
+function assertSafeTargetDir(target: string, pluginName: string, pkgRoot?: string): void {
+  const resolved = path.resolve(target);
+  if (path.dirname(resolved) === resolved) {
+    throw new Error(`[${pluginName}] Refusing to use filesystem root as target directory: ${resolved}`);
+  }
+  const normTarget = normalizeProjectKey(resolved);
+  const normHome = normalizeProjectKey(os.homedir());
+  if (normHome && normTarget === normHome) {
+    throw new Error(`[${pluginName}] Refusing to use home directory as target directory: ${resolved}`);
+  }
+  if (pkgRoot) {
+    const normPkg = normalizeProjectKey(pkgRoot);
+    if (normPkg && (isSameOrSubpath(normTarget, normPkg) || isSameOrSubpath(normPkg, normTarget))) {
+      throw new Error(
+        `[${pluginName}] Refusing to install into a target that overlaps the source package directory: ${resolved}`,
+      );
+    }
+  }
 }
 
 function pathExistsOrSymlink(target: string): boolean {
@@ -109,13 +144,29 @@ export function spawnNodeScript(scriptPath: string, args: readonly string[]): vo
   const child = spawn(process.execPath, [scriptPath, ...args], {
     stdio: 'inherit',
   });
-  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-    process.on(sig, () => {
-      if (!child.killed) child.kill(sig);
-    });
-  }
+  const forwardSigint = () => {
+    if (!child.killed) child.kill('SIGINT');
+  };
+  const forwardSigterm = () => {
+    if (!child.killed) child.kill('SIGTERM');
+  };
+  process.on('SIGINT', forwardSigint);
+  process.on('SIGTERM', forwardSigterm);
+  const detach = () => {
+    process.off('SIGINT', forwardSigint);
+    process.off('SIGTERM', forwardSigterm);
+  };
+  child.on('error', (err) => {
+    detach();
+    console.error(`[spawn] failed to launch ${scriptPath}: ${err.message}`);
+    process.exit(1);
+  });
   child.on('exit', (code, signal) => {
-    if (signal) process.kill(process.pid, signal);
+    detach();
+    if (signal) {
+      process.kill(process.pid, signal);
+      return;
+    }
     process.exit(code ?? 0);
   });
 }
@@ -130,7 +181,16 @@ export function runPluginCli(config: PluginCliConfig, argv: readonly string[] = 
   const defaultPluginDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', config.pluginName);
   const defaultDataDir = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', config.pluginName);
   const serverEntryRel = config.serverEntryRel ?? path.join('dist', 'mcp', 'server.js');
-  const appHtmlRel = config.appHtmlRel ?? path.join('dist', 'app', 'index.html');
+  const appHtmlRel = config.appHtmlRel === undefined ? path.join('dist', 'app', 'index.html') : config.appHtmlRel;
+
+  const resolveTargetArg = (args: string[]): string => {
+    const parsed = parseOptionStrict(args, '--target');
+    if (parsed.error) {
+      console.error(`[${config.pluginName}] ${parsed.error}`);
+      process.exit(1);
+    }
+    return path.resolve(parsed.value ?? defaultPluginDir);
+  };
 
   const printHelp = () => {
     const extraLines = config.extraCommands
@@ -156,13 +216,13 @@ Options:
   };
 
   const cmdInstall = (args: string[]) => {
-    const target = path.resolve(parseOption(args, '--target') ?? defaultPluginDir);
+    const target = resolveTargetArg(args);
     const useLink = args.includes('--link');
     const skipDeps = args.includes('--no-deps');
 
     const serverEntry = path.join(pkgRoot, serverEntryRel);
-    const appHtml = path.join(pkgRoot, appHtmlRel);
-    if (!fs.existsSync(serverEntry) || !fs.existsSync(appHtml)) {
+    const appHtml = appHtmlRel !== null ? path.join(pkgRoot, appHtmlRel) : null;
+    if (!fs.existsSync(serverEntry) || (appHtml !== null && !fs.existsSync(appHtml))) {
       console.error(`[${config.pluginName}] Built artifacts not found in dist/. Run \`npm run build\` first.`);
       process.exit(1);
     }
@@ -171,16 +231,24 @@ Options:
     fs.mkdirSync(parentDir, { recursive: true });
 
     if (useLink) {
-      if (target === pkgRoot) {
+      if (normalizeProjectKey(target) === normalizeProjectKey(pkgRoot)) {
         console.log(`[${config.pluginName}] Target is already the package directory: ${target}`);
         return;
+      }
+      try {
+        assertSafeTargetDir(target, config.pluginName, pkgRoot);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
       }
       removeExisting(target);
       fs.symlinkSync(pkgRoot, target, process.platform === 'win32' ? 'junction' : 'dir');
       console.log(`[${config.pluginName}] Linked plugin: ${target} -> ${pkgRoot}`);
     } else {
-      if (target === pkgRoot) {
-        console.error(`[${config.pluginName}] Refusing to overwrite the source package directory itself.`);
+      try {
+        assertSafeTargetDir(target, config.pluginName, pkgRoot);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
         process.exit(1);
       }
 
@@ -210,14 +278,14 @@ Options:
         // Atomic swap with rollback protection so an existing install is never left broken
         const hadExisting = pathExistsOrSymlink(target);
         if (hadExisting) {
-          fs.renameSync(target, backupDir);
+          renameWithWindowsRetry(target, backupDir);
         }
         try {
-          fs.renameSync(stagingDir, target);
+          renameWithWindowsRetry(stagingDir, target);
         } catch (swapErr) {
           if (hadExisting && pathExistsOrSymlink(backupDir)) {
             try {
-              fs.renameSync(backupDir, target);
+              renameWithWindowsRetry(backupDir, target);
             } catch {
               // best effort rollback
             }
@@ -246,7 +314,13 @@ Next step:
   };
 
   const cmdUninstall = (args: string[]) => {
-    const target = path.resolve(parseOption(args, '--target') ?? defaultPluginDir);
+    const target = resolveTargetArg(args);
+    try {
+      assertSafeTargetDir(target, config.pluginName);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
     if (!pathExistsOrSymlink(target)) {
       console.log(`[${config.pluginName}] Not installed at ${target}`);
       return;
@@ -257,7 +331,7 @@ Next step:
   };
 
   const cmdStatus = (args: string[]) => {
-    const target = path.resolve(parseOption(args, '--target') ?? defaultPluginDir);
+    const target = resolveTargetArg(args);
     let state = 'not installed';
     try {
       const stat = fs.lstatSync(target);
@@ -305,7 +379,7 @@ Next step:
     cmdStatus(rest);
   } else if (cmd === 'serve') {
     cmdServe(rest);
-  } else if (config.extraCommands && cmd in config.extraCommands) {
+  } else if (config.extraCommands && Object.hasOwn(config.extraCommands, cmd)) {
     config.extraCommands[cmd]!.run(rest, pkgRoot);
   } else {
     console.error(`[${config.pluginName}] Unknown command: ${cmd}`);
@@ -358,11 +432,15 @@ export function checkVersionAlignment(options?: VersionAlignmentOptions): Versio
   if (!fs.existsSync(pkgPath)) {
     errors.push(`Missing package.json at ${pkgPath}`);
   } else {
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
-    if (typeof pkg.version !== 'string' || pkg.version.trim() === '') {
-      errors.push('package.json is missing a valid string "version" field');
-    } else {
-      files.packageJson = pkg.version.trim();
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+      if (typeof pkg.version !== 'string' || pkg.version.trim() === '') {
+        errors.push('package.json is missing a valid string "version" field');
+      } else {
+        files.packageJson = pkg.version.trim();
+      }
+    } catch (err) {
+      errors.push(`Failed to parse package.json: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -373,11 +451,15 @@ export function checkVersionAlignment(options?: VersionAlignmentOptions): Versio
     if (!pluginExists) {
       errors.push(`Missing plugin.json at ${pluginPath}`);
     } else {
-      const plugin = JSON.parse(fs.readFileSync(pluginPath, 'utf8')) as { version?: unknown };
-      if (typeof plugin.version !== 'string' || plugin.version.trim() === '') {
-        errors.push('plugin.json is missing a valid string "version" field');
-      } else {
-        files.pluginJson = plugin.version.trim();
+      try {
+        const plugin = JSON.parse(fs.readFileSync(pluginPath, 'utf8')) as { version?: unknown };
+        if (typeof plugin.version !== 'string' || plugin.version.trim() === '') {
+          errors.push('plugin.json is missing a valid string "version" field');
+        } else {
+          files.pluginJson = plugin.version.trim();
+        }
+      } catch (err) {
+        errors.push(`Failed to parse plugin.json: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
@@ -385,13 +467,25 @@ export function checkVersionAlignment(options?: VersionAlignmentOptions): Versio
   if (options?.checkLockfile !== false) {
     const lockPath = path.join(rootDir, 'package-lock.json');
     if (fs.existsSync(lockPath)) {
-      const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as {
-        version?: unknown;
-        packages?: Record<string, { version?: unknown }>;
-      };
-      if (typeof lock.version === 'string') files.lockfileRoot = lock.version.trim();
-      const selfVer = lock.packages?.['']?.version;
-      if (typeof selfVer === 'string') files.lockfileSelf = selfVer.trim();
+      try {
+        const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as {
+          version?: unknown;
+          packages?: Record<string, { version?: unknown }>;
+        };
+        if (typeof lock.version === 'string' && lock.version.trim() !== '') {
+          files.lockfileRoot = lock.version.trim();
+        } else {
+          errors.push('package-lock.json is missing a valid string "version" field');
+        }
+        const selfVer = lock.packages?.['']?.version;
+        if (typeof selfVer === 'string' && selfVer.trim() !== '') {
+          files.lockfileSelf = selfVer.trim();
+        } else if (lock.packages && typeof lock.packages === 'object') {
+          errors.push('package-lock.json packages[""] is missing a valid string "version" field');
+        }
+      } catch (err) {
+        errors.push(`Failed to parse package-lock.json: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   }
 

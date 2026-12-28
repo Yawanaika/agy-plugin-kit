@@ -37,7 +37,13 @@ export class RotatingAuditLog<T extends Record<string, unknown>> {
       if (typeof val === 'string' && val.length > 0) {
         let cleaned = redactText(val, extraSecrets);
         if (this.maxFieldLength > 0 && cleaned.length > this.maxFieldLength) {
-          cleaned = cleaned.slice(0, this.maxFieldLength) + '…';
+          let cut = this.maxFieldLength;
+          const lastCode = cleaned.charCodeAt(cut - 1);
+          // Avoid splitting a UTF-16 surrogate pair (e.g. emoji) into a lone high surrogate
+          if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) {
+            cut -= 1;
+          }
+          cleaned = cleaned.slice(0, cut) + '…';
         }
         sanitized[field] = cleaned;
       }
@@ -52,13 +58,31 @@ export class RotatingAuditLog<T extends Record<string, unknown>> {
       filter?: (entry: T) => boolean;
       newestFirst?: boolean;
       maxScanLines?: number;
+      /** Backfill from `<filePath>.1` when the current file has fewer than `limit` matches (default true). */
+      includeRotated?: boolean;
     },
   ): T[] {
-    return readJsonlTail<T>(this.filePath, {
+    if (limit <= 0) return [];
+    const newestFirst = options?.newestFirst ?? false;
+    const current = readJsonlTail<T>(this.filePath, {
       limit,
       filter: options?.filter,
-      newestFirst: options?.newestFirst ?? false,
+      newestFirst: true,
       maxScanLines: options?.maxScanLines,
     });
+    let combined = current;
+    if (options?.includeRotated !== false && current.length < limit) {
+      const remaining = limit - current.length;
+      const older = readJsonlTail<T>(`${this.filePath}.1`, {
+        limit: remaining,
+        filter: options?.filter,
+        newestFirst: true,
+        maxScanLines: options?.maxScanLines,
+      });
+      if (older.length > 0) {
+        combined = [...current, ...older];
+      }
+    }
+    return newestFirst ? combined : combined.reverse();
   }
 }

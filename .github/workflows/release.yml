@@ -9,9 +9,14 @@ permissions:
   contents: write
   id-token: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,6 +28,23 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run typecheck && npm run build && npm test
+      - name: Verify version & tag alignment
+        run: |
+          node -e "import('./dist/cli.js').then((m) => m.assertVersionAlignment({ requirePluginJson: false, expectedTag: process.env.GITHUB_REF_NAME }))"
+      - name: Resolve prerelease channel
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if echo "$TAG" | grep -qE -- '-dev(\.|[0-9]|$)'; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "dist_tag=dev" >> "$GITHUB_OUTPUT"
+          elif echo "$TAG" | grep -qE -- '-(alpha|beta|rc)'; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "dist_tag=beta" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+          fi
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -31,7 +53,11 @@ jobs:
             echo "GitHub release ${GITHUB_REF_NAME} already exists; skipping."
             exit 0
           fi
-          gh release create "${GITHUB_REF_NAME}" --title "agy-plugin-kit ${GITHUB_REF_NAME}" --generate-notes
+          PRERELEASE_FLAG=""
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "${GITHUB_REF_NAME}" --title "agy-plugin-kit ${GITHUB_REF_NAME}" --generate-notes $PRERELEASE_FLAG
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -45,4 +71,4 @@ jobs:
             echo "agy-plugin-kit@${VER} is already published on npm; skipping publish."
             exit 0
           fi
-          npm publish --access public --provenance
+          npm publish --tag "${{ steps.meta.outputs.dist_tag }}" --access public --provenance

@@ -13,6 +13,50 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const GLOBAL_PROJECT_KEY = '*';
+export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
+export const APP_ONLY_META = { ui: { visibility: ['app'] as const } } as const;
+
+const UNEXPANDED_PLACEHOLDER_RE = /\$\{[A-Za-z0-9_]+\}/;
+
+function expandLeadingTilde(rawPath: string): string {
+  if (rawPath === '~') return os.homedir();
+  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function realpathNative(p: string): string {
+  const fn = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
+  return fn(p);
+}
+
+/**
+ * Resolve symlinks and native OS casing (e.g. macOS APFS `/users` -> `/Users`) via `realpathSync.native`.
+ * When `target` does not exist yet, walks up to the deepest existing ancestor, canonicalizes it,
+ * and rejoins the remaining trailing segments (so `/tmp/proj/new-sub` resolves to `/private/tmp/proj/new-sub`).
+ */
+function resolveRealpathWithAncestor(resolved: string): string {
+  try {
+    return realpathNative(resolved);
+  } catch {
+    // Walk up until we find an existing ancestor
+    const suffix: string[] = [];
+    let cur = resolved;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return resolved;
+      suffix.push(path.basename(cur));
+      cur = parent;
+      try {
+        const realAncestor = realpathNative(cur);
+        return path.join(realAncestor, ...suffix.reverse());
+      } catch {
+        // continue walking up
+      }
+    }
+  }
+}
 
 export interface ResolvePluginDataDirOptions {
   /** Explicit data directory (e.g. from CLI `--data-dir` or test fixture). Takes highest priority. */
@@ -31,13 +75,17 @@ export interface ResolvePluginDataDirOptions {
  */
 export function resolvePluginDataDir(pluginName: string, options?: ResolvePluginDataDirOptions): string {
   const explicit = options?.dataDir?.trim();
-  if (explicit) return path.resolve(explicit);
+  if (explicit && !UNEXPANDED_PLACEHOLDER_RE.test(explicit)) {
+    return path.resolve(expandLeadingTilde(explicit));
+  }
   if (options?.envVar) {
     const fromEnv = process.env[options.envVar]?.trim();
-    if (fromEnv) return path.resolve(fromEnv);
+    if (fromEnv && !UNEXPANDED_PLACEHOLDER_RE.test(fromEnv)) {
+      return path.resolve(expandLeadingTilde(fromEnv));
+    }
   }
   const base = options?.baseDir?.trim()
-    ? path.resolve(options.baseDir.trim())
+    ? path.resolve(expandLeadingTilde(options.baseDir.trim()))
     : path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data');
   return path.join(base, pluginName);
 }
@@ -55,12 +103,12 @@ export function parseCliFlag(argv: readonly string[], flag: string): string | un
     let raw: string | undefined;
     if (arg.startsWith(`${flag}=`)) {
       raw = arg.slice(flag.length + 1);
-    } else if (arg === flag && argv[i + 1]) {
+    } else if (arg === flag && argv[i + 1] && !argv[i + 1]!.startsWith('-')) {
       raw = argv[i + 1]!;
     }
     if (raw !== undefined) {
       const val = raw.trim();
-      if (val !== '' && !/^\$\{[A-Z0-9_]+\}$/.test(val)) {
+      if (val !== '' && !UNEXPANDED_PLACEHOLDER_RE.test(val)) {
         return val;
       }
     }
@@ -102,11 +150,7 @@ export function normalizeProjectKey(raw: string, options?: NormalizeProjectKeyOp
   }
 
   if (useRealpath) {
-    try {
-      resolved = fs.realpathSync(resolved);
-    } catch {
-      // Path may not exist yet — keep lexical resolution
-    }
+    resolved = resolveRealpathWithAncestor(resolved);
   }
 
   let normalized = resolved.replace(/\\/g, '/');
@@ -166,7 +210,7 @@ export interface RootsResolver {
 
 function fileUriToPath(uri: string): string | null {
   try {
-    if (!uri.startsWith('file://')) return null;
+    if (!/^file:\/\//i.test(uri)) return null;
     return fileURLToPath(uri);
   } catch {
     return null;
@@ -184,23 +228,38 @@ export function createRootsResolver(
   const ttlMs = options?.ttlMs ?? 10_000;
   const timeoutMs = options?.timeoutMs ?? 1_500;
   let cached: { roots: string[]; expiresAt: number } | null = null;
-  let inFlight: Promise<string[]> | null = null;
+  let lastKnownRoots: string[] = [];
+  let generation = 0;
+  let inFlight: { gen: number; promise: Promise<string[]> } | null = null;
 
-  const fetchOnce = async (): Promise<string[]> => {
+  const fetchOnce = async (gen: number): Promise<string[]> => {
     try {
       const caps = server.getClientCapabilities();
-      if (!caps?.roots) return [];
+      if (!caps?.roots) {
+        if (gen === generation) {
+          lastKnownRoots = [];
+          cached = { roots: [], expiresAt: Date.now() + ttlMs };
+        }
+        return [];
+      }
 
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
       const timeoutPromise = new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(null);
+        }, timeoutMs);
         timer.unref?.();
       });
 
       const res = await Promise.race([server.listRoots(), timeoutPromise]);
       if (timer) clearTimeout(timer);
 
-      if (!res || !Array.isArray(res.roots)) return [];
+      if (timedOut || !res || !Array.isArray(res.roots)) {
+        // Retain last known roots on transient timeout so workspace confinement does not silently drop
+        return [...lastKnownRoots];
+      }
       const paths: string[] = [];
       for (const r of res.roots) {
         const p = typeof r?.uri === 'string' ? fileUriToPath(r.uri) : null;
@@ -210,10 +269,13 @@ export function createRootsResolver(
         }
       }
       const unique = [...new Set(paths)];
-      cached = { roots: unique, expiresAt: Date.now() + ttlMs };
+      if (gen === generation) {
+        lastKnownRoots = unique;
+        cached = { roots: unique, expiresAt: Date.now() + ttlMs };
+      }
       return unique;
     } catch {
-      return [];
+      return [...lastKnownRoots];
     }
   };
 
@@ -222,16 +284,27 @@ export function createRootsResolver(
       if (!forceRefresh && cached && Date.now() < cached.expiresAt) {
         return [...cached.roots];
       }
-      if (!inFlight) {
-        inFlight = fetchOnce().finally(() => {
-          inFlight = null;
-        });
+      if (forceRefresh) {
+        generation += 1;
+        cached = null;
+        inFlight = null;
       }
-      const roots = await inFlight;
+      if (!inFlight || inFlight.gen !== generation) {
+        const gen = generation;
+        const promise = fetchOnce(gen).finally(() => {
+          if (inFlight && inFlight.gen === gen) {
+            inFlight = null;
+          }
+        });
+        inFlight = { gen, promise };
+      }
+      const roots = await inFlight.promise;
       return [...roots];
     },
     invalidate(): void {
+      generation += 1;
       cached = null;
+      inFlight = null;
     },
   };
 }
@@ -279,7 +352,7 @@ export function resolveModelProjectPath(
   const fallback = options?.fallbackActive ? normalizeProjectKey(options.fallbackActive) : '';
   if (fallback && fallback !== GLOBAL_PROJECT_KEY) return fallback;
 
-  if (options?.trustRequestedWhenNoRoots !== false && reqNorm !== '') {
+  if (options?.trustRequestedWhenNoRoots === true && reqNorm !== '') {
     return reqNorm;
   }
 
@@ -347,26 +420,27 @@ export interface TruncateUtf8Result {
  */
 export function truncateUtf8(input: string, maxBytes: number): TruncateUtf8Result {
   const buf = Buffer.from(input, 'utf8');
-  if (maxBytes <= 0) {
+  const limit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) ? Math.floor(maxBytes) : 0;
+  if (limit <= 0) {
     return { text: '', truncated: buf.length > 0, originalBytes: buf.length, keptBytes: 0 };
   }
-  if (buf.length <= maxBytes) {
+  if (buf.length <= limit) {
     return { text: input, truncated: false, originalBytes: buf.length, keptBytes: buf.length };
   }
 
   // Walk back past any incomplete multi-byte UTF-8 continuation bytes (0b10xxxxxx)
-  let cut = maxBytes;
+  let cut = limit;
   while (cut > 0 && (buf[cut]! & 0b1100_0000) === 0b1000_0000) {
     cut -= 1;
   }
-  // If we stopped at a leading byte whose sequence extends beyond maxBytes, exclude that leading byte too
+  // If we stopped at a leading byte whose sequence extends beyond limit, exclude that leading byte too
   if (cut > 0) {
     const lead = buf[cut - 1]!;
     let seqLen = 1;
     if ((lead & 0b1110_0000) === 0b1100_0000) seqLen = 2;
     else if ((lead & 0b1111_0000) === 0b1110_0000) seqLen = 3;
     else if ((lead & 0b1111_1000) === 0b1111_0000) seqLen = 4;
-    if (cut - 1 + seqLen > maxBytes) {
+    if (cut - 1 + seqLen > limit) {
       cut -= 1;
     }
   }
@@ -429,9 +503,88 @@ export function isDirectEntrypoint(argv1: string | undefined, metaUrl: string): 
   const selfPath = fileURLToPath(metaUrl);
   const resolvedArgv = path.resolve(argv1);
   if (resolvedArgv === selfPath) return true;
-  try {
-    return fs.realpathSync(resolvedArgv) === fs.realpathSync(selfPath);
-  } catch {
-    return false;
+  const realArgv = resolveRealpathWithAncestor(resolvedArgv);
+  const realSelf = resolveRealpathWithAncestor(selfPath);
+  if (process.platform === 'win32') {
+    return realArgv.toLowerCase() === realSelf.toLowerCase();
   }
+  return realArgv === realSelf;
+}
+
+/**
+ * Shared structured error base class for AGY plugin services (`code`, `message`, optional `details`).
+ */
+export class PluginError extends Error {
+  readonly code: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'PluginError';
+    this.code = code;
+    if (details !== undefined) this.details = details;
+  }
+}
+
+/**
+ * Read `version` from a plugin's `package.json` relative to a module's `import.meta.url` or explicit path.
+ */
+export function readPackageVersion(metaUrlOrPkgPath: string, relativeToPkgJson = '../../package.json', fallback = '0.0.0'): string {
+  try {
+    const pkgPath = metaUrlOrPkgPath.startsWith('file://')
+      ? path.resolve(path.dirname(fileURLToPath(metaUrlOrPkgPath)), relativeToPkgJson)
+      : path.resolve(metaUrlOrPkgPath);
+    const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    return typeof raw.version === 'string' && raw.version.trim() !== '' ? raw.version.trim() : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface McpToolJsonResponse {
+  [key: string]: unknown;
+  isError?: boolean;
+  content: Array<{ type: 'text'; text: string }>;
+  structuredContent?: Record<string, unknown>;
+}
+
+/** Standard success payload for app-only MCP tools consumed by `AgyAppBridge.callTool`. */
+export function createAppOk<T>(data: T): McpToolJsonResponse {
+  const payload: Record<string, unknown> = { ok: true, data };
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+/** Standard error payload for app-only or model MCP tools. */
+export function createAppErr(
+  code: string,
+  error: string,
+  extra?: Record<string, unknown>,
+  options?: { isError?: boolean },
+): McpToolJsonResponse {
+  const payload: Record<string, unknown> = { ok: false, code, error, ...(extra ?? {}) };
+  return {
+    isError: options?.isError !== false,
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+/** Standard model-facing JSON tool result with UTF-8 safe byte truncation (default 64 KiB). */
+export function createModelJsonResult(
+  payload: Record<string, unknown>,
+  options?: { maxBytes?: number; includeStructuredContent?: boolean },
+): McpToolJsonResponse {
+  const maxBytes = options?.maxBytes ?? 64 * 1024;
+  const serialized = JSON.stringify(payload, null, 2);
+  const trunc = truncateUtf8(serialized, maxBytes);
+  const text = trunc.truncated
+    ? `${trunc.text}\n\n... [truncated ${trunc.originalBytes - trunc.keptBytes} bytes]`
+    : trunc.text;
+  return {
+    content: [{ type: 'text', text }],
+    ...(options?.includeStructuredContent === false ? {} : { structuredContent: payload }),
+  };
 }

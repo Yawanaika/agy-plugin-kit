@@ -13,6 +13,7 @@
 import {
   App,
   applyDocumentTheme,
+  applyHostFonts,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
@@ -75,7 +76,9 @@ export class AgyAppBridge<TState> {
   private connecting: Promise<void> | null = null;
   private listeners: BridgeListeners<TState> = {};
   private lastInitialState: TState | null = null;
+  private lastHostContext: McpUiHostContext | null = null;
   private contextItems: BridgeContextItem[] = [];
+  private contextQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: AgyAppBridgeOptions<TState>) {
     this.opts = options;
@@ -86,6 +89,9 @@ export class AgyAppBridge<TState> {
     if (this.lastInitialState && l.onToolResult) {
       l.onToolResult(this.lastInitialState);
     }
+    if (this.lastHostContext && l.onHostContext) {
+      l.onHostContext(this.lastHostContext);
+    }
     if (l.onContextItemsChange) {
       l.onContextItemsChange([...this.contextItems]);
     }
@@ -93,6 +99,15 @@ export class AgyAppBridge<TState> {
 
   getContextItems(): BridgeContextItem[] {
     return [...this.contextItems];
+  }
+
+  private applyHostContext(ctx: McpUiHostContext | undefined): void {
+    if (!ctx) return;
+    if (ctx.theme) applyDocumentTheme(ctx.theme);
+    if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
+    this.lastHostContext = ctx;
+    this.listeners.onHostContext?.(ctx);
   }
 
   async connect(): Promise<BridgeCapabilitiesSummary> {
@@ -111,26 +126,41 @@ export class AgyAppBridge<TState> {
           }
         };
         app.onhostcontextchanged = (ctx) => {
-          if (ctx.theme) applyDocumentTheme(ctx.theme);
-          if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-          this.listeners.onHostContext?.(ctx);
+          this.applyHostContext(ctx);
         };
         try {
           await app.connect();
         } catch (err) {
-          // Reset connecting promise on failure so subsequent retries can recover
+          // Close failed instance to avoid leaking window message listeners on retry
+          try {
+            await app.close();
+          } catch {
+            // ignore close error
+          }
           this.connecting = null;
           throw err;
         }
-        const ctx = app.getHostContext();
-        if (ctx?.theme) applyDocumentTheme(ctx.theme);
-        if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
         this.app = app;
         this.connected = true;
+        this.applyHostContext(app.getHostContext());
       })();
     }
     await this.connecting;
     return this.capabilitiesSummary();
+  }
+
+  async disconnect(): Promise<void> {
+    const app = this.app;
+    this.app = null;
+    this.connected = false;
+    this.connecting = null;
+    if (app) {
+      try {
+        await app.close();
+      } catch {
+        // ignore close error
+      }
+    }
   }
 
   private capabilitiesSummary(): BridgeCapabilitiesSummary {
@@ -151,16 +181,28 @@ export class AgyAppBridge<TState> {
     try {
       const raw = await this.app.callServerTool({ name, arguments: args });
       const sc = (raw as { structuredContent?: unknown })?.structuredContent;
-      if (sc && typeof sc === 'object') {
+      if (sc && typeof sc === 'object' && !Array.isArray(sc) && typeof (sc as Record<string, unknown>).ok === 'boolean') {
         return sc as BridgeRpcResult<T>;
       }
       const txt = raw.content?.find((c): c is { type: 'text'; text: string } => c.type === 'text')?.text;
       if (txt) {
         try {
-          return JSON.parse(txt) as BridgeRpcResult<T>;
+          const parsed: unknown = JSON.parse(txt);
+          if (
+            parsed !== null &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            typeof (parsed as Record<string, unknown>).ok === 'boolean'
+          ) {
+            return parsed as BridgeRpcResult<T>;
+          }
+          return { ok: !raw.isError, data: parsed as T, error: raw.isError ? txt : undefined };
         } catch {
           return { ok: !raw.isError, data: txt as unknown as T, error: raw.isError ? txt : undefined };
         }
+      }
+      if (sc && typeof sc === 'object' && !Array.isArray(sc)) {
+        return { ok: !raw.isError, data: sc as T };
       }
       return { ok: !raw.isError };
     } catch (e) {
@@ -192,6 +234,15 @@ export class AgyAppBridge<TState> {
     return true;
   }
 
+  private enqueueContextOp<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.contextQueue.then(op, op);
+    this.contextQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   /**
    * Attach a context reference to the user's next message.
    * Accumulates multiple references (deduping by `id` or `label`) so selecting a second table/host
@@ -202,60 +253,68 @@ export class AgyAppBridge<TState> {
     text: string,
     options?: { id?: string; description?: string; replace?: boolean },
   ): Promise<'attached' | 'copied' | 'failed'> {
-    const id = options?.id ?? label;
-    const item: BridgeContextItem = {
-      id,
-      label,
-      text,
-      ...(options?.description ? { description: options.description } : {}),
-    };
+    return this.enqueueContextOp(async () => {
+      const id = options?.id ?? label;
+      const item: BridgeContextItem = {
+        id,
+        label,
+        text,
+        ...(options?.description ? { description: options.description } : {}),
+      };
 
-    const caps = this.app?.getHostCapabilities();
-    if (this.app && caps?.updateModelContext) {
-      const prev = [...this.contextItems];
-      if (options?.replace) {
-        this.contextItems = [item];
-      } else {
-        const filtered = this.contextItems.filter((x) => x.id !== id);
-        const maxItems = this.opts.maxContextItems ?? 12;
-        this.contextItems = [...filtered, item].slice(-maxItems);
+      const caps = this.app?.getHostCapabilities();
+      if (this.app && caps?.updateModelContext) {
+        const prev = [...this.contextItems];
+        if (options?.replace) {
+          this.contextItems = [item];
+        } else {
+          const filtered = this.contextItems.filter((x) => x.id !== id);
+          const maxItems = Math.max(1, Math.floor(this.opts.maxContextItems ?? 12));
+          this.contextItems = [...filtered, item].slice(-maxItems);
+        }
+        try {
+          await this.syncContextItems();
+          this.listeners.onContextItemsChange?.([...this.contextItems]);
+          return 'attached';
+        } catch {
+          this.contextItems = prev;
+          // fallback to clipboard below
+        }
       }
+
       try {
-        await this.syncContextItems();
-        this.listeners.onContextItemsChange?.([...this.contextItems]);
-        return 'attached';
+        await navigator.clipboard.writeText(text);
+        return 'copied';
       } catch {
-        this.contextItems = prev;
-        // fallback to clipboard below
+        return 'failed';
       }
-    }
-
-    try {
-      await navigator.clipboard.writeText(text);
-      return 'copied';
-    } catch {
-      return 'failed';
-    }
+    });
   }
 
   async removeContextItem(id: string): Promise<void> {
-    this.contextItems = this.contextItems.filter((x) => x.id !== id);
-    this.listeners.onContextItemsChange?.([...this.contextItems]);
-    try {
-      await this.syncContextItems();
-    } catch {
-      // ignore if host lacks capability
-    }
+    return this.enqueueContextOp(async () => {
+      const prev = [...this.contextItems];
+      this.contextItems = this.contextItems.filter((x) => x.id !== id);
+      try {
+        await this.syncContextItems();
+        this.listeners.onContextItemsChange?.([...this.contextItems]);
+      } catch {
+        this.contextItems = prev;
+      }
+    });
   }
 
   async clearContextItems(): Promise<void> {
-    this.contextItems = [];
-    this.listeners.onContextItemsChange?.([]);
-    try {
-      await this.syncContextItems();
-    } catch {
-      // ignore
-    }
+    return this.enqueueContextOp(async () => {
+      const prev = [...this.contextItems];
+      this.contextItems = [];
+      try {
+        await this.syncContextItems();
+        this.listeners.onContextItemsChange?.([]);
+      } catch {
+        this.contextItems = prev;
+      }
+    });
   }
 
   async sendChatMessage(text: string, options?: { target?: 'current' | 'new' }): Promise<boolean> {

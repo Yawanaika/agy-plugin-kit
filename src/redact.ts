@@ -10,6 +10,10 @@ export interface RedactOptions {
   redactHomeDir?: boolean;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
  * Redacts common credentials, API tokens, passwords in URLs / SQL / shell commands, and PEM private keys.
  */
@@ -25,7 +29,18 @@ export function redactText(input: string, extraSecretsOrOpts?: readonly string[]
     try {
       const home = os.homedir();
       if (home && home.length > 1) {
-        out = out.split(home).join('~');
+        const variants = new Set<string>([home]);
+        if (home.includes('\\')) {
+          variants.add(home.replace(/\\/g, '/'));
+          variants.add(home.replace(/\\/g, '\\\\'));
+        }
+        for (const variant of variants) {
+          if (process.platform === 'win32') {
+            out = out.replace(new RegExp(escapeRegExp(variant), 'gi'), '~');
+          } else {
+            out = out.split(variant).join('~');
+          }
+        }
       }
     } catch {
       // ignore if homedir unavailable
@@ -46,26 +61,36 @@ export function redactText(input: string, extraSecretsOrOpts?: readonly string[]
     // HTTP Authorization headers (Bearer / Basic)
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
     .replace(/\b(Basic\s+)[A-Za-z0-9+/=]{6,}/gi, '$1[REDACTED]')
-    // URL embedded credentials: scheme://user:pass@host
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s@]+)@/gi, '$1:[REDACTED]@')
-    // Shell env vars & CLI flags with secrets
+    // URL embedded credentials: scheme://[user]:pass@host (also handles password-only URLs like redis://:pass@host)
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]*):([^/\s@]+)@/gi, '$1:[REDACTED]@')
+    // Shell env vars (including prefixed names like POSTGRES_PASSWORD=, OPENAI_API_KEY=, WEBDAV_PASSWORD=)
     .replace(
-      /\b((?:MYSQL_PWD|PGPASSWORD|REDISCLI_AUTH|SSHPASS|API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|NPM_TOKEN|GH_TOKEN|GITHUB_TOKEN|DB_PASSWORD|PASSWORD|PASSWD)\s*=\s*)(?:'[^']*'|"[^"]*"|\S+)/gi,
+      /\b([A-Z0-9_]*(?:MYSQL_PWD|PGPASSWORD|REDISCLI_AUTH|SSHPASS|API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|NPM_TOKEN|GH_TOKEN|GITHUB_TOKEN|DB_PASSWORD|CLIENT_SECRET|PASSWORD|PASSWD)\s*=\s*)(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\S+)/gi,
       '$1[REDACTED]',
     )
     .replace(
-      /(--(?:password|passwd|pass|token|secret|api-key|auth-token)(?:=|\s+))(?:'[^']*'|"[^"]*"|\S+)/gi,
+      /(--(?:password|passwd|pass|token|secret|api-key|auth-token)(?:=|\s+))(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\S+)/gi,
       '$1[REDACTED]',
     )
-    .replace(/(\bsshpass\s+-p\s*)(?:'[^']*'|"[^"]*"|\S+)/gi, '$1[REDACTED]')
-    .replace(/(\becho\s+)(?:'[^']*'|"[^"]*"|\S+)(\s*\|\s*sudo\s+-S\b)/gi, '$1[REDACTED]$2')
-    .replace(/(\bcurl\b[^\n]*?(?:-u|--user)\s+[^:\s'"]+):(?:'[^']*'|"[^"]*"|\S+)/gi, '$1:[REDACTED]')
+    .replace(/(\bsshpass\s+-p\s*)(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\S+)/gi, '$1[REDACTED]')
+    .replace(/(\becho\s+)(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\S+)(\s*\|\s*sudo\s+-S\b)/gi, '$1[REDACTED]$2')
+    .replace(
+      /(\bcurl\b[^\n]*?(?:-u|--user)(?:=|\s+))(?:'([^':\n]*):(?:''|[^'])*'|"([^":\n]*):(?:\\.|[^"\\])*"|([^:\s'"]+):(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\S+))/gi,
+      (_m, prefix: string, uSingle: string | undefined, uDouble: string | undefined, uBare: string | undefined) => {
+        if (uSingle !== undefined) return `${prefix}'${uSingle}:[REDACTED]'`;
+        if (uDouble !== undefined) return `${prefix}"${uDouble}:[REDACTED]"`;
+        return `${prefix}${uBare ?? ''}:[REDACTED]`;
+      },
+    )
+    // MySQL CLI inline password flag: mysql -u root -pSecret
+    .replace(/(\bmysql(?:dump)?\b[^\n]*?\s-p)(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\S+)/gi, '$1[REDACTED]')
     // SQL password clauses: IDENTIFIED BY '...' / WITH PASSWORD '...'
-    .replace(/(\bIDENTIFIED\s+(?:WITH\s+\S+\s+)?BY\s+)(?:'[^']*'|"[^"]*")/gi, "$1'[REDACTED]'")
-    .replace(/(\b(?:WITH\s+)?(?:ENCRYPTED\s+)?PASSWORD\s+)(?:'[^']*'|"[^"]*")/gi, "$1'[REDACTED]'")
-    // Redis AUTH command in JSON or CLI form
-    .replace(/(\[\s*"AUTH"\s*,\s*(?:"[^"]*"\s*,\s*)?)"[^"]*"/gi, '$1"[REDACTED]"')
-    .replace(/(\bredis-cli\b[^\n]*?-a\s+)(?:'[^']*'|"[^"]*"|\S+)/gi, '$1[REDACTED]');
+    .replace(/(\bIDENTIFIED\s+(?:WITH\s+\S+\s+)?BY\s+)(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*")/gi, "$1'[REDACTED]'")
+    .replace(/(\b(?:WITH\s+)?(?:ENCRYPTED\s+)?PASSWORD\s+)(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*")/gi, "$1'[REDACTED]'")
+    // Redis AUTH command in JSON, CLI (-a), or plain text form
+    .replace(/(\[\s*"AUTH"\s*,\s*(?:"(?:\\.|[^"\\])*"\s*,\s*)?)"(?:\\.|[^"\\])*"/gi, '$1"[REDACTED]"')
+    .replace(/(\bredis-cli\b[^\n]*?-a\s+)(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\S+)/gi, '$1[REDACTED]')
+    .replace(/(^\s*AUTH\s+(?:(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\S+)\s+)?)(?:'(?:''|[^'])*'|"(?:\\.|[^"\\])*"|\S+)/gim, '$1[REDACTED]');
 
   if (opts.extraSecrets) {
     for (const secret of opts.extraSecrets) {

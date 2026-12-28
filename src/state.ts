@@ -21,6 +21,10 @@ export interface JsonStateStoreOptions<T extends object> {
   fileMode?: number;
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
 /**
  * Atomic JSON state store for plugin UI state and preferences.
  */
@@ -42,11 +46,12 @@ export class JsonStateStore<T extends object> {
   }
 
   get(): T {
-    const raw = readJson<Partial<T>>(this.filePath, this.defaults());
+    const raw = readJson<unknown>(this.filePath, this.defaults());
+    const safeRaw = isPlainObject(raw) ? (raw as Partial<T>) : {};
     if (this.sanitize) {
-      return this.sanitize(raw && typeof raw === 'object' ? raw : {});
+      return this.sanitize(safeRaw);
     }
-    return { ...this.defaults(), ...(raw && typeof raw === 'object' ? raw : {}) };
+    return { ...this.defaults(), ...safeRaw };
   }
 
   set(next: T): T {
@@ -100,9 +105,17 @@ export class ProjectConfigStore<T extends object> {
   }
 
   private load(): ProjectConfigFile<T> {
-    const raw = readJson<ProjectConfigFile<T>>(this.filePath, { configs: {} });
-    const configs = raw && typeof raw === 'object' && raw.configs && typeof raw.configs === 'object' ? raw.configs : {};
-    return { configs: { ...configs } };
+    const raw = readJson<unknown>(this.filePath, { configs: {} });
+    const configs = Object.create(null) as Record<string, T>;
+    if (isPlainObject(raw) && isPlainObject(raw.configs)) {
+      for (const [k, v] of Object.entries(raw.configs)) {
+        if (!isPlainObject(v)) continue;
+        const normKey = normalizeProjectKey(k);
+        if (!normKey) continue;
+        configs[normKey] = v as T;
+      }
+    }
+    return { configs };
   }
 
   private save(data: ProjectConfigFile<T>): void {
@@ -111,11 +124,12 @@ export class ProjectConfigStore<T extends object> {
 
   get(projectPath: string): T {
     const key = normalizeProjectKey(projectPath);
-    const raw = key ? this.load().configs[key] : undefined;
-    if (!raw || typeof raw !== 'object') {
+    const configs = this.load().configs;
+    const raw = key && Object.hasOwn(configs, key) ? configs[key] : undefined;
+    if (!isPlainObject(raw)) {
       return this.defaults();
     }
-    return this.sanitize ? this.sanitize(raw) : { ...this.defaults(), ...raw };
+    return this.sanitize ? this.sanitize(raw as Partial<T>) : { ...this.defaults(), ...(raw as Partial<T>) };
   }
 
   set(projectPath: string, config: T): T {
@@ -137,7 +151,7 @@ export class ProjectConfigStore<T extends object> {
     const key = normalizeProjectKey(projectPath);
     if (!key) return false;
     const data = this.load();
-    if (!(key in data.configs)) return false;
+    if (!Object.hasOwn(data.configs, key)) return false;
     delete data.configs[key];
     this.save(data);
     return true;

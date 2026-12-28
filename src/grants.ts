@@ -46,6 +46,10 @@ function resolveGrantsFilePath(dirOrFile: string, defaultFileName: string): stri
   return dirOrFile.toLowerCase().endsWith('.json') ? dirOrFile : path.join(dirOrFile, defaultFileName);
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
 function ruleToLevel(rule: GrantRuleValue): GrantLevel {
   return rule === 'deny' ? 'none' : rule;
 }
@@ -88,26 +92,30 @@ export class PolicyGrantStore {
   }
 
   getConfig(): PolicyGrantsConfig {
-    const fallback: PolicyGrantsConfig = { globalDefault: this.defaultGlobalLevel, projects: {} };
-    const raw = readJson<Partial<PolicyGrantsConfig>>(this.filePath, fallback);
+    const fallback: PolicyGrantsConfig = { globalDefault: this.defaultGlobalLevel, projects: Object.create(null) };
+    const raw = readJson<unknown>(this.filePath, fallback);
+    const obj = isPlainObject(raw) ? raw : {};
     const globalDefault: GrantLevel =
-      raw.globalDefault === 'ro' || raw.globalDefault === 'none' || raw.globalDefault === 'rw'
-        ? raw.globalDefault
+      obj.globalDefault === 'ro' || obj.globalDefault === 'none' || obj.globalDefault === 'rw'
+        ? obj.globalDefault
         : this.defaultGlobalLevel;
 
-    const projects: Record<string, Record<string, GrantRuleValue>> = {};
-    if (raw.projects && typeof raw.projects === 'object') {
-      for (const [k, v] of Object.entries(raw.projects)) {
-        if (!v || typeof v !== 'object') continue;
+    const projects = Object.create(null) as Record<string, Record<string, GrantRuleValue>>;
+    if (isPlainObject(obj.projects)) {
+      for (const [k, v] of Object.entries(obj.projects)) {
+        if (!isPlainObject(v)) continue;
         const normKey = normalizePolicyProjectKey(k);
-        const cleanRules: Record<string, GrantRuleValue> = {};
+        const cleanRules = Object.create(null) as Record<string, GrantRuleValue>;
         for (const [target, rule] of Object.entries(v)) {
+          const cleanTarget = target.trim();
+          if (!cleanTarget) continue;
           if (rule === 'rw' || rule === 'ro' || rule === 'deny') {
-            cleanRules[target] = rule;
+            cleanRules[cleanTarget] = rule;
           }
         }
         if (Object.keys(cleanRules).length > 0) {
-          projects[normKey] = { ...(projects[normKey] ?? {}), ...cleanRules };
+          const existing = Object.hasOwn(projects, normKey) ? projects[normKey]! : Object.create(null);
+          projects[normKey] = Object.assign(Object.create(null), existing, cleanRules);
         }
       }
     }
@@ -133,7 +141,9 @@ export class PolicyGrantStore {
     const cfg = this.getConfig();
     const normProject = normalizePolicyProjectKey(projectKey);
     const target = targetOrWildcard.trim() || '*';
-    if (!cfg.projects[normProject]) cfg.projects[normProject] = {};
+    if (!Object.hasOwn(cfg.projects, normProject)) {
+      cfg.projects[normProject] = Object.create(null) as Record<string, GrantRuleValue>;
+    }
     cfg.projects[normProject]![target] = level;
     this.save(cfg);
     return cfg;
@@ -143,7 +153,7 @@ export class PolicyGrantStore {
     const cfg = this.getConfig();
     const normProject = normalizePolicyProjectKey(projectKey);
     const target = targetOrWildcard.trim() || '*';
-    if (cfg.projects[normProject]) {
+    if (Object.hasOwn(cfg.projects, normProject)) {
       delete cfg.projects[normProject]![target];
       if (Object.keys(cfg.projects[normProject]!).length === 0) {
         delete cfg.projects[normProject];
@@ -153,24 +163,31 @@ export class PolicyGrantStore {
     return cfg;
   }
 
-  effectiveGrant(projectKey: string, target: string, options?: { environment?: string }): GrantLevel {
+  effectiveGrant(projectKey: string, rawTarget: string, options?: { environment?: string }): GrantLevel {
     const cfg = this.getConfig();
     const normProject = normalizePolicyProjectKey(projectKey);
+    const target = rawTarget.trim();
 
     if (normProject !== GLOBAL_PROJECT_KEY) {
       // 1. Deepest matching project or ancestor path with an explicit per-target rule
-      const perTargetProjectKeys = Object.keys(cfg.projects).filter(
-        (k) => k !== GLOBAL_PROJECT_KEY && cfg.projects[k]?.[target] !== undefined,
-      );
-      const bestTargetProject = matchDeepestAncestorKey(perTargetProjectKeys, normProject);
-      if (bestTargetProject !== undefined) {
-        return ruleToLevel(cfg.projects[bestTargetProject]![target]!);
+      if (target !== '') {
+        const perTargetProjectKeys = Object.keys(cfg.projects).filter((k) => {
+          if (k === GLOBAL_PROJECT_KEY) return false;
+          const rules = cfg.projects[k];
+          return rules !== undefined && Object.hasOwn(rules, target);
+        });
+        const bestTargetProject = matchDeepestAncestorKey(perTargetProjectKeys, normProject);
+        if (bestTargetProject !== undefined) {
+          return ruleToLevel(cfg.projects[bestTargetProject]![target]!);
+        }
       }
 
       // 2. Deepest matching project or ancestor path with a wildcard '*' rule
-      const wildcardProjectKeys = Object.keys(cfg.projects).filter(
-        (k) => k !== GLOBAL_PROJECT_KEY && cfg.projects[k]?.['*'] !== undefined,
-      );
+      const wildcardProjectKeys = Object.keys(cfg.projects).filter((k) => {
+        if (k === GLOBAL_PROJECT_KEY) return false;
+        const rules = cfg.projects[k];
+        return rules !== undefined && Object.hasOwn(rules, '*');
+      });
       const bestWildcardProject = matchDeepestAncestorKey(wildcardProjectKeys, normProject);
       if (bestWildcardProject !== undefined) {
         return ruleToLevel(cfg.projects[bestWildcardProject]!['*']!);
@@ -178,10 +195,10 @@ export class PolicyGrantStore {
     }
 
     // 3. Global '*' explicit overrides
-    const globalRules = cfg.projects[GLOBAL_PROJECT_KEY];
+    const globalRules = Object.hasOwn(cfg.projects, GLOBAL_PROJECT_KEY) ? cfg.projects[GLOBAL_PROJECT_KEY] : undefined;
     if (globalRules) {
-      if (globalRules[target] !== undefined) return ruleToLevel(globalRules[target]!);
-      if (globalRules['*'] !== undefined) return ruleToLevel(globalRules['*']!);
+      if (target !== '' && Object.hasOwn(globalRules, target)) return ruleToLevel(globalRules[target]!);
+      if (Object.hasOwn(globalRules, '*')) return ruleToLevel(globalRules['*']!);
     }
 
     // 4. Restricted environment protection (e.g. ungranted 'prod' defaults to 'none')
@@ -213,8 +230,6 @@ export interface ResourceGrantStoreOptions<TIdField extends string = 'resourceId
   fileMode?: number;
 }
 
-const PATH_KEY_RE = /^(?:[a-z]:[\\/]|\/)/i;
-
 interface RawResourceGrantsFile<TIdField extends string> {
   grants: Record<string, ResourceGrantEntry<TIdField>[]>;
 }
@@ -242,37 +257,47 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
   ): ResourceGrantEntry<TIdField>[] {
     const map = new Map<string, ResourceGrantEntry<TIdField>>();
     for (const g of [...a, ...b]) {
+      if (!isPlainObject(g)) continue;
       const id = g[this.idField];
+      const modeVal = g.mode;
       if (typeof id !== 'string' || id === '') continue;
+      if (modeVal !== 'ro' && modeVal !== 'rw') continue;
+      const grantedAt = typeof g.grantedAt === 'string' ? g.grantedAt : '';
+      const entry = {
+        [this.idField]: id,
+        mode: modeVal,
+        grantedAt,
+      } as ResourceGrantEntry<TIdField>;
       const prev = map.get(id);
       if (!prev) {
-        map.set(id, { ...g });
+        map.set(id, entry);
         continue;
       }
-      const mode: AccessMode = prev.mode === 'rw' || g.mode === 'rw' ? 'rw' : g.mode;
+      const mode: AccessMode = prev.mode === 'rw' || entry.mode === 'rw' ? 'rw' : 'ro';
       map.set(id, {
         ...prev,
         mode,
-        grantedAt: prev.grantedAt > g.grantedAt ? prev.grantedAt : g.grantedAt,
+        grantedAt: prev.grantedAt > entry.grantedAt ? prev.grantedAt : entry.grantedAt,
       });
     }
     return [...map.values()];
   }
 
   private load(): RawResourceGrantsFile<TIdField> {
-    const raw = readJson<RawResourceGrantsFile<TIdField>>(this.filePath, { grants: {} });
-    const grants: Record<string, ResourceGrantEntry<TIdField>[]> = {};
-    for (const [k, list] of Object.entries(raw.grants ?? {})) {
+    const raw = readJson<unknown>(this.filePath, { grants: {} });
+    const grants = Object.create(null) as Record<string, ResourceGrantEntry<TIdField>[]>;
+    if (!isPlainObject(raw) || !isPlainObject(raw.grants)) {
+      return { grants };
+    }
+    for (const [k, list] of Object.entries(raw.grants)) {
       if (!Array.isArray(list)) continue;
-      const key =
-        k === GLOBAL_PROJECT_KEY
-          ? GLOBAL_PROJECT_KEY
-          : PATH_KEY_RE.test(k)
-            ? normalizeProjectKey(k)
-            : k.trim();
+      const key = k === GLOBAL_PROJECT_KEY ? GLOBAL_PROJECT_KEY : normalizeProjectKey(k);
       if (!key) continue;
-      const prev = grants[key];
-      grants[key] = prev ? this.mergeLists(prev, list) : list;
+      const prev = Object.hasOwn(grants, key) ? grants[key]! : [];
+      const merged = this.mergeLists(prev, list as ResourceGrantEntry<TIdField>[]);
+      if (merged.length > 0) {
+        grants[key] = merged;
+      }
     }
     return { grants };
   }
@@ -298,7 +323,9 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
   directGrantsFor(projectKey: string): Array<Record<TIdField, string> & { mode: AccessMode }> {
     const key = normalizeProjectKey(projectKey);
     if (!key) return [];
-    return (this.load().grants[key] ?? []).map(
+    const data = this.load().grants;
+    const list = Object.hasOwn(data, key) ? data[key]! : [];
+    return list.map(
       (g) => ({ [this.idField]: g[this.idField], mode: g.mode }) as Record<TIdField, string> & { mode: AccessMode },
     );
   }
@@ -309,9 +336,10 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
     const key = normalizeProjectKey(projectKey);
     if (!key) return [];
 
+    const globalList = Object.hasOwn(data, GLOBAL_PROJECT_KEY) ? data[GLOBAL_PROJECT_KEY]! : [];
     const map = new Map<string, Record<TIdField, string> & { mode: AccessMode; scope: 'project' | 'global' }>();
     if (key !== GLOBAL_PROJECT_KEY) {
-      for (const g of data[GLOBAL_PROJECT_KEY] ?? []) {
+      for (const g of globalList) {
         const id = g[this.idField];
         map.set(id, this.makeView(id, g.mode, 'global') as Record<TIdField, string> & { mode: AccessMode; scope: 'project' | 'global' });
       }
@@ -327,7 +355,7 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
       return [...map.values()];
     }
 
-    for (const g of data[GLOBAL_PROJECT_KEY] ?? []) {
+    for (const g of globalList) {
       const id = g[this.idField];
       map.set(id, this.makeView(id, g.mode, 'global') as Record<TIdField, string> & { mode: AccessMode; scope: 'project' | 'global' });
     }
@@ -338,7 +366,7 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
     const key = normalizeProjectKey(projectKey);
     if (!key) throw new Error('projectKey must not be empty');
     const data = this.load();
-    const list = data.grants[key] ?? [];
+    const list = Object.hasOwn(data.grants, key) ? data.grants[key]! : [];
     const existing = list.find((g) => g[this.idField] === resourceId);
     if (existing) {
       existing.mode = mode;
@@ -358,8 +386,8 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
     const key = normalizeProjectKey(projectKey);
     if (!key) return;
     const data = this.load();
-    const list = data.grants[key];
-    if (!list) return;
+    if (!Object.hasOwn(data.grants, key)) return;
+    const list = data.grants[key]!;
     const next = list.filter((g) => g[this.idField] !== resourceId);
     if (next.length === list.length) return;
     if (next.length === 0) delete data.grants[key];
@@ -385,7 +413,8 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
       }
     }
 
-    const globalModes = (data[GLOBAL_PROJECT_KEY] ?? [])
+    const globalList = Object.hasOwn(data, GLOBAL_PROJECT_KEY) ? data[GLOBAL_PROJECT_KEY]! : [];
+    const globalModes = globalList
       .filter((g) => g[this.idField] === resourceId)
       .map((g) => g.mode);
     if (globalModes.length > 0) {

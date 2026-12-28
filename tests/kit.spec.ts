@@ -2,17 +2,22 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   appendJsonl,
   ChallengeStore,
   checkVersionAlignment,
+  createAppErr,
   createAppHtmlReader,
+  createAppOk,
+  createModelJsonResult,
   createRootsResolver,
   decryptExportBundle,
+  decryptExportBundleAsync,
   decryptFieldMap,
   EncryptedSecretMapStore,
   encryptExportBundle,
+  encryptExportBundleAsync,
   encryptFieldMap,
   FileSecretVault,
   GLOBAL_PROJECT_KEY,
@@ -21,6 +26,7 @@ import {
   matchDeepestAncestorKey,
   normalizeProjectKey,
   parseCliFlag,
+  PluginError,
   PolicyGrantStore,
   ProjectConfigStore,
   readJson,
@@ -37,6 +43,7 @@ import {
   withFileLock,
   writeJsonAtomic,
 } from '../src/index.js';
+import { AgyAppBridge } from '../src/bridge.js';
 
 const tempDirs: string[] = [];
 
@@ -109,9 +116,10 @@ describe('io', () => {
       }),
     ]);
 
-    expect(order[0] === 'a-start' ? order : ['a-start', 'a-end', 'b-start', 'b-end']).toEqual(
-      order[0] === 'a-start' ? ['a-start', 'a-end', 'b-start', 'b-end'] : ['a-start', 'a-end', 'b-start', 'b-end'],
-    );
+    expect([
+      ['a-start', 'a-end', 'b-start', 'b-end'],
+      ['b-start', 'b-end', 'a-start', 'a-end'],
+    ]).toContainEqual(order);
     expect(fs.existsSync(lockFile)).toBe(false);
 
     // Stale lock recovery
@@ -460,7 +468,7 @@ describe('vault map & guard meta & cli alignment', () => {
 
     await outerReady;
     await expect(
-      withFileLock(target, () => 'second', { timeoutMs: 120, retryMs: 20, staleMs: 60_000 }),
+      withFileLock(target, () => 'second', { timeoutMs: 120, pollMs: 20, staleMs: 60_000 }),
     ).rejects.toThrow(/lock/i);
 
     releaseOuter();
@@ -556,5 +564,301 @@ describe('vault map & guard meta & cli alignment', () => {
     expect(fs.lstatSync(targetDir).isSymbolicLink()).toBe(true);
     runPluginCli(cfg, ['uninstall', '--target', targetDir]);
     expect(fs.existsSync(targetDir)).toBe(false);
+  });
+});
+
+describe('v1.2.x security & correctness regressions', () => {
+  it('preserves multi-byte UTF-8 across chunk boundaries in readJsonlTail and backfills rotated audit logs', () => {
+    const dir = mkTmp();
+    const logFile = path.join(dir, 'utf8.jsonl');
+    // Write enough Chinese + emoji records so 4096-byte chunk boundaries cut across multi-byte sequences
+    for (let i = 0; i < 80; i += 1) {
+      appendJsonl(logFile, { i, msg: `审计记录_${i}_中文内容🚀…${'测'.repeat(40)}` }, { maxBytes: 0 });
+    }
+    const tail = readJsonlTail<{ i: number; msg: string }>(logFile, { limit: 60, chunkBytes: 4096 });
+    expect(tail).toHaveLength(60);
+    for (const row of tail) {
+      expect(row.msg).not.toContain('\uFFFD');
+      expect(row.msg).toContain(`审计记录_${row.i}_中文内容🚀…`);
+    }
+
+    // RotatingAuditLog backfills from .1 when active file just rotated
+    const rotAudit = new RotatingAuditLog<{ id: number; command: string }>(path.join(dir, 'rot-audit.jsonl'), {
+      maxBytes: 400,
+      maxFieldLength: 5,
+    });
+    for (let i = 0; i < 12; i += 1) {
+      rotAudit.append({ id: i, command: `abcd🚀xyz-${i}` });
+    }
+    const combined = rotAudit.tail(6);
+    expect(combined.length).toBeGreaterThanOrEqual(4);
+    // Surrogate pair should not be split into a lone high surrogate
+    expect(combined[combined.length - 1]!.command).toBe('abcd…');
+  });
+
+  it('prevents stale holder from deleting a newly acquired file lock', async () => {
+    const dir = mkTmp();
+    const lockFile = path.join(dir, '.race.lock');
+    // Simulate another holder replacing the lock while an outer holder is running
+    let releaseOuter!: () => void;
+    const outerDone = new Promise<void>((r) => {
+      releaseOuter = r;
+    });
+    let acquiredOuter!: () => void;
+    const outerReady = new Promise<void>((r) => {
+      acquiredOuter = r;
+    });
+
+    const p1 = withFileLock(
+      lockFile,
+      async () => {
+        acquiredOuter();
+        await outerDone;
+      },
+      { staleMs: 0 },
+    );
+    await outerReady;
+    // Externally replace lock with another owner's token
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: 'other-owner', ts: Date.now() }) + '\n');
+    releaseOuter();
+    await p1;
+    // Outer holder's finally MUST NOT delete the other owner's lock
+    expect(fs.existsSync(lockFile)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(lockFile, 'utf8')).token).toBe('other-owner');
+  });
+
+  it('blocks Object.prototype bypasses in PolicyGrantStore, ResourceGrantStore, and EncryptedSecretMapStore', () => {
+    const dir = mkTmp();
+    const pStore = new PolicyGrantStore(dir);
+    pStore.setGrant('/work', 'real-host', 'rw');
+    expect(pStore.effectiveGrant('/work', 'toString', { environment: 'prod' })).toBe('none');
+    expect(pStore.effectiveGrant('/work', 'constructor', { environment: 'prod' })).toBe('none');
+    expect(pStore.effectiveGrant('/work', '  real-host  ')).toBe('rw');
+    pStore.setGrant('/work', '__proto__', 'deny');
+    expect(pStore.effectiveGrant('/work', '__proto__')).toBe('none');
+
+    const rStore = new ResourceGrantStore(path.join(dir, 'res-grants.json'), { idField: 'connId' });
+    writeJsonAtomic(rStore.filePath, {
+      grants: {
+        toString: [{ connId: 'db1', mode: 'ro', grantedAt: '2026-01-01T00:00:00Z' }],
+        '/proj': [
+          { connId: 'db1', mode: 'bad-mode', grantedAt: '2026-01-01T00:00:00Z' },
+          { connId: 'db1', mode: 'rw', grantedAt: '2026-01-01T00:00:00Z' },
+        ],
+      },
+    });
+    expect(rStore.check('/proj', 'db1')).toBe('rw');
+
+    const sStore = new EncryptedSecretMapStore<{ password?: string }>(path.join(dir, 'sec.json'), {
+      aadPrefix: 'kit-test',
+    });
+    sStore.set('__proto__', { password: 'proto-secret' });
+    expect(sStore.get('__proto__')).toEqual({ password: 'proto-secret' });
+    sStore.set('host:5432', { password: 'colon-secret' });
+    expect(sStore.get('host:5432')).toEqual({ password: 'colon-secret' });
+    sStore.delete('toString');
+    expect(sStore.get('host:5432')).toEqual({ password: 'colon-secret' });
+  });
+
+  it('canonicalizes non-existent subpaths under symlinked dirs and fails closed when no roots', async () => {
+    const dir = mkTmp();
+    const realSub = path.join(dir, 'real-root');
+    const linkSub = path.join(dir, 'link-root');
+    fs.mkdirSync(realSub, { recursive: true });
+    fs.symlinkSync(realSub, linkSub, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const normReal = normalizeProjectKey(path.join(realSub, 'future', 'nested'));
+    const normLink = normalizeProjectKey(path.join(linkSub, 'future', 'nested'));
+    expect(normLink).toBe(normReal);
+
+    // Default fail-closed when roots are empty and no trusted env/fallback is configured
+    expect(resolveModelProjectPath('/spoof/project', [])).toBe(GLOBAL_PROJECT_KEY);
+    expect(resolveModelProjectPath('/allowed/project', [], { trustRequestedWhenNoRoots: true })).toBe(
+      normalizeProjectKey('/allowed/project'),
+    );
+
+    // Roots resolver retains last known roots on transient timeout
+    let call = 0;
+    const sampleUri = pathToFileURL(realSub).href;
+    const resolver = createRootsResolver(
+      {
+        getClientCapabilities: () => ({ roots: {} }),
+        listRoots: () => {
+          call += 1;
+          if (call === 1) return Promise.resolve({ roots: [{ uri: sampleUri }] });
+          return new Promise(() => {}); // hang on refresh
+        },
+      },
+      { ttlMs: 1, timeoutMs: 30 },
+    );
+    const initial = await resolver.getRoots();
+    expect(initial).toEqual([normalizeProjectKey(realSub)]);
+    await new Promise((r) => setTimeout(r, 10));
+    const retained = await resolver.getRoots();
+    expect(retained).toEqual(initial);
+  });
+
+  it('redacts password-only URLs, prefixed env vars, quoted curl -u, SQL escaped quotes, and mysql -p', () => {
+    const raw = [
+      'redis://:redisPass99@127.0.0.1:6379/0',
+      'POSTGRES_PASSWORD=pgSec! OPENAI_API_KEY=tok123456 WEBDAV_PASSWORD="wd\\"pass"',
+      'curl -u "admin:curlSec1" https://example.com',
+      'curl --user=bob:curlSec2 https://example.com',
+      "ALTER USER 'u' IDENTIFIED BY 'foo''SecretTail'",
+      'mysql -u root -pMySqlPass99 db',
+      'AUTH default myRedisAuthPass',
+    ].join('\n');
+    const clean = redactText(raw);
+    for (const leaked of ['redisPass99', 'pgSec!', 'tok123456', 'wd\\"pass', 'curlSec1', 'curlSec2', 'SecretTail', 'MySqlPass99', 'myRedisAuthPass']) {
+      expect(clean).not.toContain(leaked);
+    }
+  });
+
+  it('rejects unknown KDFs, supports async export bundle round-trip, and rejects undefined payload', async () => {
+    expect(() => encryptExportBundle(undefined, 'StrongPass123!')).toThrow(/undefined/i);
+    const bundle = await encryptExportBundleAsync({ ok: true }, 'StrongPass123!', { format: 'test-v1' });
+    expect(await decryptExportBundleAsync(bundle, 'StrongPass123!', { expectedFormat: 'test-v1' })).toEqual({ ok: true });
+    expect(() => decryptExportBundle({ ...bundle, kdf: 'scrypt-v99' }, 'StrongPass123!')).toThrow(/KDF/i);
+
+    const dir = mkTmp();
+    const vault = new FileSecretVault(dir);
+    const env = vault.encrypt('val', 'ctx');
+    expect(vault.decrypt(env, 'ctx')).toBe('val');
+    vault.dispose();
+    expect(() => vault.decrypt('not-an-envelope' as never, 'ctx')).toThrow(/malformed/i);
+  });
+
+  it('rejects --target= empty value, supports headless CLI, and reports corrupt JSON in checkVersionAlignment', () => {
+    const dir = mkTmp();
+    const pkgRoot = path.join(dir, 'pkg');
+    const targetDir = path.join(dir, 'plugins', 'headless');
+    fs.mkdirSync(path.join(pkgRoot, 'dist', 'mcp'), { recursive: true });
+    writeJsonAtomic(path.join(pkgRoot, 'package.json'), { name: 'headless', version: '1.0.0' });
+    fs.writeFileSync(path.join(pkgRoot, 'dist', 'mcp', 'server.js'), '// headless', 'utf8');
+
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {
+      throw new Error('CLI_EXIT');
+    }) as never);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(() =>
+        runPluginCli(
+          {
+            pluginName: 'headless',
+            displayName: 'Headless',
+            tagline: 'Headless test',
+            pkgRoot,
+            bundleEntries: ['dist', 'package.json'],
+            appHtmlRel: null,
+          },
+          ['uninstall', '--target='],
+        ),
+      ).toThrow('CLI_EXIT');
+      expect(
+        () =>
+          runPluginCli(
+            {
+              pluginName: 'headless',
+              displayName: 'Headless',
+              tagline: 'Headless test',
+              pkgRoot,
+              bundleEntries: ['dist', 'package.json'],
+              appHtmlRel: null,
+              extraCommands: {},
+            },
+            ['toString'],
+          ),
+      ).toThrow('CLI_EXIT');
+    } finally {
+      exitSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+
+    // Headless install succeeds without dist/app/index.html
+    runPluginCli(
+      {
+        pluginName: 'headless',
+        displayName: 'Headless',
+        tagline: 'Headless test',
+        pkgRoot,
+        bundleEntries: ['dist', 'package.json'],
+        appHtmlRel: null,
+      },
+      ['install', '--no-deps', '--target', targetDir],
+    );
+    expect(fs.existsSync(path.join(targetDir, 'dist', 'mcp', 'server.js'))).toBe(true);
+
+    // Corrupt package.json returns structured error instead of throwing
+    fs.writeFileSync(path.join(dir, 'package.json'), '{bad', 'utf8');
+    const res = checkVersionAlignment({ rootDir: dir, requirePluginJson: false });
+    expect(res.ok).toBe(false);
+    expect(res.errors[0]).toContain('Failed to parse package.json');
+
+    // Shared MCP helpers
+    const okRes = createAppOk({ count: 3 });
+    expect(okRes.structuredContent).toEqual({ ok: true, data: { count: 3 } });
+    const errRes = createAppErr('BAD_REQ', 'oops');
+    expect(errRes.isError).toBe(true);
+    const modelRes = createModelJsonResult({ msg: '你好'.repeat(20) }, { maxBytes: 24 });
+    expect(modelRes.content[0]!.text).toContain('truncated');
+    expect(new PluginError('E_TEST', 'boom').code).toBe('E_TEST');
+  });
+
+  it('handles non-envelope JSON responses and serialized context mutations in AgyAppBridge', async () => {
+    const bridge = new AgyAppBridge<{ ready: boolean }>({
+      name: 'TestApp',
+      version: '1.0.0',
+      isInitialState: (sc): sc is { ready: boolean } => sc.ready === true,
+      maxContextItems: 0, // should clamp to >= 1
+    });
+
+    const updates: unknown[] = [];
+    let failNextUpdate = false;
+    const fakeApp = {
+      getHostCapabilities: () => ({ updateModelContext: true, message: true, openLinks: true }),
+      getHostContext: () => ({ theme: 'dark' }),
+      callServerTool: async ({ name }: { name: string }) => {
+        if (name === 'primitive') return { content: [{ type: 'text', text: 'null' }], isError: false };
+        if (name === 'envelope') return { content: [{ type: 'text', text: '{"ok":true,"data":{"x":1}}' }] };
+        return { content: [{ type: 'text', text: '[1,2,3]' }], isError: false };
+      },
+      updateModelContext: async (arg: unknown) => {
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('sync failed');
+        }
+        updates.push(arg);
+      },
+      close: async () => {},
+    };
+    (bridge as unknown as { app: unknown; connected: boolean }).app = fakeApp;
+    (bridge as unknown as { app: unknown; connected: boolean }).connected = true;
+
+    expect(await bridge.callTool('primitive', {})).toEqual({ ok: true, data: null, error: undefined });
+    expect(await bridge.callTool('envelope', {})).toEqual({ ok: true, data: { x: 1 } });
+    expect(await bridge.callTool('array', {})).toEqual({ ok: true, data: [1, 2, 3], error: undefined });
+
+    const r1 = await bridge.attachContext('A', 'text-a');
+    expect(r1).toBe('attached');
+    expect(bridge.getContextItems()).toHaveLength(1);
+    const r2 = await bridge.attachContext('B', 'text-b');
+    expect(r2).toBe('attached');
+    // Clamped to 1 item
+    expect(bridge.getContextItems().map((x) => x.label)).toEqual(['B']);
+
+    // Failed removeContextItem rolls back state
+    failNextUpdate = true;
+    await bridge.removeContextItem('B');
+    expect(bridge.getContextItems().map((x) => x.label)).toEqual(['B']);
+
+    await bridge.disconnect();
+    expect(await bridge.callTool('envelope', {})).toMatchObject({ ok: false, code: 'NOT_CONNECTED' });
+  });
+
+  it('guards truncateUtf8 against NaN/fractional limits and parseCliFlag against subsequent flags', () => {
+    expect(truncateUtf8('你好世界', 4.7).text).toBe('你');
+    expect(truncateUtf8('你好世界', Number.NaN).text).toBe('');
+    expect(parseCliFlag(['--data-dir', '--verbose'], '--data-dir')).toBeUndefined();
+    expect(parseCliFlag(['--data-dir=${PLUGIN_DATA}/sub'], '--data-dir')).toBeUndefined();
   });
 });

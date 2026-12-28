@@ -9,7 +9,8 @@ export const DIR_MODE = 0o700;
 export const FILE_MODE = 0o600;
 export const DEFAULT_AUDIT_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB
 
-const ensuredDirs = new Set<string>();
+const ensuredDirs = new Map<string, number>();
+const MAX_ENSURED_DIRS = 2048;
 
 export function chmodBestEffort(target: string, mode: number): void {
   try {
@@ -24,12 +25,14 @@ export function ensureDir(dir: string, mode = DIR_MODE): void {
   if (!fs.existsSync(resolved)) {
     fs.mkdirSync(resolved, { recursive: true, mode });
     chmodBestEffort(resolved, mode);
-    ensuredDirs.add(resolved);
+    if (ensuredDirs.size >= MAX_ENSURED_DIRS) ensuredDirs.clear();
+    ensuredDirs.set(resolved, mode);
     return;
   }
-  if (!ensuredDirs.has(resolved)) {
+  if (ensuredDirs.get(resolved) !== mode) {
     chmodBestEffort(resolved, mode);
-    ensuredDirs.add(resolved);
+    if (ensuredDirs.size >= MAX_ENSURED_DIRS) ensuredDirs.clear();
+    ensuredDirs.set(resolved, mode);
   }
 }
 
@@ -38,17 +41,45 @@ export interface ReadJsonOptions {
   backupCorrupt?: boolean;
 }
 
+function readFileWithWindowsRetry(filePath: string): string {
+  const maxAttempts = process.platform === 'win32' ? 5 : 1;
+  let lastErr: unknown;
+  for (let i = 0; i < maxAttempts; i += 1) {
+    try {
+      return fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        const end = Date.now() + 25 * (i + 1);
+        while (Date.now() < end) {
+          // spin briefly
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 export function readJson<T>(filePath: string, fallback: T, options?: ReadJsonOptions): T {
-  if (!fs.existsSync(filePath)) return fallback;
+  let raw: string;
   try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    if (raw.trim() === '') return fallback;
+    raw = readFileWithWindowsRetry(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return fallback;
+    throw err;
+  }
+  if (raw.trim() === '') return fallback;
+  try {
     return JSON.parse(raw) as T;
-  } catch {
-    if (options?.backupCorrupt !== false) {
+  } catch (err) {
+    if (err instanceof SyntaxError && options?.backupCorrupt !== false) {
       try {
         const bak = `${filePath}.corrupt.${Date.now()}.bak`;
-        fs.renameSync(filePath, bak);
+        renameWithWindowsRetry(filePath, bak);
         chmodBestEffort(bak, FILE_MODE);
       } catch {
         // Ignore backup error
@@ -58,7 +89,7 @@ export function readJson<T>(filePath: string, fallback: T, options?: ReadJsonOpt
   }
 }
 
-function renameWithWindowsRetry(src: string, dest: string): void {
+export function renameWithWindowsRetry(src: string, dest: string): void {
   const maxAttempts = process.platform === 'win32' ? 5 : 1;
   let lastErr: unknown;
   for (let i = 0; i < maxAttempts; i += 1) {
@@ -83,13 +114,20 @@ function renameWithWindowsRetry(src: string, dest: string): void {
 }
 
 export function writeJsonAtomic(filePath: string, data: unknown, mode = FILE_MODE): void {
+  if (data === undefined) {
+    throw new Error('writeJsonAtomic: data must not be undefined');
+  }
   const dir = path.dirname(filePath);
   ensureDir(dir);
   const tmp = path.join(
     dir,
     `.${path.basename(filePath)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
   );
-  const payload = JSON.stringify(data, null, 2) + '\n';
+  const serialized = JSON.stringify(data, null, 2);
+  if (serialized === undefined) {
+    throw new Error('writeJsonAtomic: data is not JSON-serializable');
+  }
+  const payload = serialized + '\n';
   fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode });
   chmodBestEffort(tmp, mode);
   try {
@@ -129,15 +167,20 @@ export function appendJsonl(filePath: string, record: unknown, options?: AppendJ
       if (stat.size > 0 && stat.size + lineBytes > maxBytes) {
         const rotated = `${filePath}.1`;
         try {
-          fs.rmSync(rotated, { force: true });
-        } catch {
-          // ignore
-        }
-        try {
-          fs.renameSync(filePath, rotated);
+          // On POSIX rename atomically replaces rotated without pre-deleting it; on Windows use retry helper
+          renameWithWindowsRetry(filePath, rotated);
           chmodBestEffort(rotated, mode);
         } catch {
-          // ignore race during rotation
+          // Fallback on Windows if target couldn't be overwritten directly
+          if (process.platform === 'win32') {
+            try {
+              fs.rmSync(rotated, { force: true });
+              renameWithWindowsRetry(filePath, rotated);
+              chmodBestEffort(rotated, mode);
+            } catch {
+              // ignore race during rotation
+            }
+          }
         }
       }
     } catch {
@@ -196,17 +239,26 @@ export function readJsonlTail<T>(filePath: string, limitOrOpts: number | ReadJso
       pos -= readSize;
       const chunk = Buffer.allocUnsafe(readSize);
       const bytesRead = fs.readSync(fd, chunk, 0, readSize, pos);
-      const combined = carry.length > 0 ? Buffer.concat([chunk.subarray(0, bytesRead), carry]) : chunk.subarray(0, bytesRead);
+      const slice = chunk.subarray(0, bytesRead);
+      const combined = carry.length > 0 ? Buffer.concat([slice, carry]) : slice;
 
-      const text = combined.toString('utf8');
-      const parts = text.split(/\r?\n/);
-
-      // If we haven't reached BOF, the first segment may be an incomplete line — carry it into next chunk.
+      // Split on raw 0x0A ('\n') byte BEFORE UTF-8 decoding so multi-byte characters spanning
+      // chunk boundaries are never corrupted into U+FFFD replacement characters.
+      let decodeBuf: Buffer;
       if (pos > 0) {
-        carry = Buffer.from(parts.shift() ?? '', 'utf8');
+        const firstNl = combined.indexOf(0x0a);
+        if (firstNl === -1) {
+          carry = Buffer.from(combined);
+          continue;
+        }
+        carry = Buffer.from(combined.subarray(0, firstNl));
+        decodeBuf = combined.subarray(firstNl + 1);
       } else {
         carry = Buffer.alloc(0);
+        decodeBuf = combined;
       }
+
+      const parts = decodeBuf.toString('utf8').split(/\r?\n/);
 
       for (let i = parts.length - 1; i >= 0; i -= 1) {
         const line = parts[i]?.trim();
@@ -258,6 +310,30 @@ export interface FileLockOptions {
   staleMs?: number;
 }
 
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'ESRCH';
+  }
+}
+
+function readLockMetadata(lockPath: string): { pid?: number; token?: string; ts?: number } | null {
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8').trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as { pid?: number; token?: string; ts?: number };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Acquire an exclusive lock file (`O_EXCL`) across processes/async tasks, execute `fn`, and release.
  */
@@ -270,6 +346,7 @@ export async function withFileLock<T>(
   const pollMs = Math.max(10, options?.pollMs ?? 50);
   const staleMs = options?.staleMs ?? 120_000;
   const deadline = Date.now() + timeoutMs;
+  const ownToken = randomBytes(12).toString('hex');
 
   ensureDir(path.dirname(lockPath));
 
@@ -278,24 +355,49 @@ export async function withFileLock<T>(
     try {
       const fd = fs.openSync(lockPath, 'wx', FILE_MODE);
       try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }) + '\n', 'utf8');
-      } finally {
-        fs.closeSync(fd);
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token: ownToken, ts: Date.now() }) + '\n',
+          'utf8',
+        );
+      } catch (writeErr) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+        try {
+          fs.rmSync(lockPath, { force: true });
+        } catch {
+          // ignore
+        }
+        throw writeErr;
       }
+      fs.closeSync(fd);
       acquired = true;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== 'EEXIST') throw err;
 
-      // Check for stale lock
+      // Check for stale lock or crashed PID
       try {
         const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
+        const ageMs = Date.now() - stat.mtimeMs;
+        const meta = readLockMetadata(lockPath);
+        const deadHolder = typeof meta?.pid === 'number' && isPidDead(meta.pid);
+        if (ageMs > staleMs || deadHolder) {
+          // Atomically move the stale lock aside so only one contender reaps it
+          const staleTmp = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString('hex')}`;
           try {
-            fs.rmSync(lockPath, { force: true });
+            fs.renameSync(lockPath, staleTmp);
+            try {
+              fs.rmSync(staleTmp, { force: true });
+            } catch {
+              // ignore cleanup error
+            }
             continue;
           } catch {
-            // another contender removed it
+            // another contender already reaped or replaced it
           }
         }
       } catch {
@@ -310,11 +412,33 @@ export async function withFileLock<T>(
     }
   }
 
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  if (staleMs > 0) {
+    const intervalMs = Math.max(500, Math.floor(staleMs / 3));
+    heartbeat = setInterval(() => {
+      try {
+        const meta = readLockMetadata(lockPath);
+        if (meta?.token === ownToken) {
+          const now = new Date();
+          fs.utimesSync(lockPath, now, now);
+        }
+      } catch {
+        // ignore if lock already released
+      }
+    }, intervalMs);
+    heartbeat.unref?.();
+  }
+
   try {
     return await fn();
   } finally {
+    if (heartbeat) clearInterval(heartbeat);
     try {
-      fs.rmSync(lockPath, { force: true });
+      // Only unlink if the lock file still belongs to this holder
+      const meta = readLockMetadata(lockPath);
+      if (meta?.token === ownToken) {
+        fs.rmSync(lockPath, { force: true });
+      }
     } catch {
       // ignore
     }

@@ -7,10 +7,30 @@
  *
  * Wire-compatible with agy-sshtool v1 SecretEnvelope & EncryptedExportBundle.
  */
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, scrypt, scryptSync } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { chmodBestEffort, ensureDir, FILE_MODE, readJson, writeJsonAtomic } from './io.js';
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function scryptAsync(
+  passphrase: string,
+  salt: Buffer,
+  keylen: number,
+  opts?: { N: number; r: number; p: number; maxmem: number },
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const cb = (err: Error | null, derivedKey: Buffer) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    };
+    if (opts) scrypt(passphrase, salt, keylen, opts, cb);
+    else scrypt(passphrase, salt, keylen, cb);
+  });
+}
 
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
@@ -77,6 +97,9 @@ export class FileSecretVault implements SecretVault {
   }
 
   decrypt(envelope: SecretEnvelope, context: string): string {
+    if (!isSecretEnvelope(envelope)) {
+      throw new Error('Stored secret envelope is malformed');
+    }
     const iv = Buffer.from(envelope.iv, 'base64');
     const tag = Buffer.from(envelope.tag, 'base64');
     if (iv.length !== IV_BYTES || tag.length !== TAG_BYTES) {
@@ -96,14 +119,33 @@ export class FileSecretVault implements SecretVault {
     }
   }
 
-  private readExistingKey(): Buffer {
-    const raw = fs.readFileSync(this.keyPath, 'utf8').trim();
-    const decoded = Buffer.from(raw, 'base64');
-    if (decoded.length !== KEY_BYTES) {
-      throw new Error(`Invalid master key in ${this.keyPath}`);
+  /** Zero out the in-memory cached master key buffer. */
+  dispose(): void {
+    if (this.cachedKey) {
+      this.cachedKey.fill(0);
+      this.cachedKey = undefined;
     }
-    this.cachedKey = decoded;
-    return decoded;
+  }
+
+  private readExistingKey(): Buffer {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const raw = fs.readFileSync(this.keyPath, 'utf8').trim();
+      if (raw === '' && attempt < 4) {
+        // Brief spin in case a concurrent process just created the key file
+        const end = Date.now() + 15 * (attempt + 1);
+        while (Date.now() < end) {
+          // spin
+        }
+        continue;
+      }
+      const decoded = Buffer.from(raw, 'base64');
+      if (decoded.length !== KEY_BYTES) {
+        throw new Error(`Invalid master key in ${this.keyPath}`);
+      }
+      this.cachedKey = decoded;
+      return decoded;
+    }
+    throw new Error(`Invalid master key in ${this.keyPath}`);
   }
 
   private loadOrCreateMasterKey(allowCreate: boolean): Buffer {
@@ -129,23 +171,52 @@ export class FileSecretVault implements SecretVault {
       throw new Error(`Master key not found at ${this.keyPath}; stored secrets cannot be decrypted`);
     }
 
-    ensureDir(path.dirname(this.keyPath));
+    const dir = path.dirname(this.keyPath);
+    ensureDir(dir);
     const created = randomBytes(KEY_BYTES);
+    const content = created.toString('base64') + '\n';
+    // Write complete content to a private temp file first, then atomically link into keyPath
+    // so concurrent readers never observe a 0-byte .master.key file.
+    const tmpPath = path.join(dir, `.master.key.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
     try {
-      // Atomic exclusive create prevents two concurrent processes from overwriting each other's master key
-      fs.writeFileSync(this.keyPath, created.toString('base64') + '\n', {
-        encoding: 'utf8',
-        mode: FILE_MODE,
-        flag: 'wx',
-      });
-      chmodBestEffort(this.keyPath, FILE_MODE);
-      this.cachedKey = created;
-      return created;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
-        return this.readExistingKey();
+      fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: FILE_MODE });
+      chmodBestEffort(tmpPath, FILE_MODE);
+      try {
+        fs.linkSync(tmpPath, this.keyPath);
+        chmodBestEffort(this.keyPath, FILE_MODE);
+        this.cachedKey = created;
+        return created;
+      } catch (linkErr) {
+        const code = (linkErr as NodeJS.ErrnoException)?.code;
+        if (code === 'EEXIST') {
+          return this.readExistingKey();
+        }
+        // Fallback for filesystems that do not support hardlinks
+        try {
+          fs.writeFileSync(this.keyPath, content, { encoding: 'utf8', mode: FILE_MODE, flag: 'wx' });
+          chmodBestEffort(this.keyPath, FILE_MODE);
+          this.cachedKey = created;
+          return created;
+        } catch (wxErr) {
+          if ((wxErr as NodeJS.ErrnoException)?.code === 'EEXIST') {
+            return this.readExistingKey();
+          }
+          try {
+            if (fs.existsSync(this.keyPath) && fs.statSync(this.keyPath).size === 0) {
+              fs.rmSync(this.keyPath, { force: true });
+            }
+          } catch {
+            // ignore
+          }
+          throw wxErr;
+        }
       }
-      throw err;
+    } finally {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -169,18 +240,59 @@ export function encryptExportBundle<TFormat extends string = 'agy-export-v1'>(
   passphrase: string,
   options?: EncryptExportOptions<TFormat>,
 ): EncryptedExportBundle<TFormat> {
+  if (payload === undefined) {
+    throw new Error('Export payload must not be undefined');
+  }
   const format = (options?.format ?? 'agy-export-v1') as TFormat;
   const minLen = options?.minPassphraseLength ?? 8;
   if (!passphrase || passphrase.length < minLen) {
     throw new Error(`Export passphrase must be at least ${minLen} characters`);
+  }
+  const json = JSON.stringify(payload);
+  if (json === undefined) {
+    throw new Error('Export payload is not JSON-serializable');
   }
   const salt = randomBytes(SALT_BYTES);
   const iv = randomBytes(IV_BYTES);
   const key = scryptSync(passphrase, salt, KEY_BYTES, SCRYPT_V2_OPTS);
   const cipher = createCipheriv('aes-256-gcm', key, iv);
   cipher.setAAD(Buffer.from(format, 'utf8'));
-  const json = JSON.stringify(payload);
   const ciphertext = Buffer.concat([cipher.update(json, 'utf8'), cipher.final()]);
+  key.fill(0);
+  return {
+    format,
+    kdf: 'scrypt-v2',
+    salt: salt.toString('base64'),
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    ciphertext: ciphertext.toString('base64'),
+  };
+}
+
+export async function encryptExportBundleAsync<TFormat extends string = 'agy-export-v1'>(
+  payload: unknown,
+  passphrase: string,
+  options?: EncryptExportOptions<TFormat>,
+): Promise<EncryptedExportBundle<TFormat>> {
+  if (payload === undefined) {
+    throw new Error('Export payload must not be undefined');
+  }
+  const format = (options?.format ?? 'agy-export-v1') as TFormat;
+  const minLen = options?.minPassphraseLength ?? 8;
+  if (!passphrase || passphrase.length < minLen) {
+    throw new Error(`Export passphrase must be at least ${minLen} characters`);
+  }
+  const json = JSON.stringify(payload);
+  if (json === undefined) {
+    throw new Error('Export payload is not JSON-serializable');
+  }
+  const salt = randomBytes(SALT_BYTES);
+  const iv = randomBytes(IV_BYTES);
+  const key = await scryptAsync(passphrase, salt, KEY_BYTES, SCRYPT_V2_OPTS);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(format, 'utf8'));
+  const ciphertext = Buffer.concat([cipher.update(json, 'utf8'), cipher.final()]);
+  key.fill(0);
   return {
     format,
     kdf: 'scrypt-v2',
@@ -195,15 +307,14 @@ export interface DecryptExportOptions {
   expectedFormat?: string | readonly string[];
 }
 
-export function decryptExportBundle<T = unknown>(
+function parseAndValidateBundle(
   bundle: unknown,
-  passphrase: string,
   options?: DecryptExportOptions,
-): T {
-  if (typeof bundle !== 'object' || bundle === null) {
+): { format: string; kdf: 'scrypt-v2' | 'scrypt-v1' | undefined; salt: Buffer; iv: Buffer; tag: Buffer; ciphertext: Buffer } {
+  if (!isPlainObject(bundle)) {
     throw new Error('Invalid export bundle format');
   }
-  const b = bundle as Partial<EncryptedExportBundle>;
+  const b = bundle as Record<string, unknown>;
   if (
     typeof b.format !== 'string' ||
     typeof b.salt !== 'string' ||
@@ -212,6 +323,10 @@ export function decryptExportBundle<T = unknown>(
     typeof b.ciphertext !== 'string'
   ) {
     throw new Error('Unsupported or malformed export bundle');
+  }
+
+  if (b.kdf !== undefined && b.kdf !== 'scrypt-v1' && b.kdf !== 'scrypt-v2') {
+    throw new Error(`Unsupported export bundle KDF: ${String(b.kdf)}`);
   }
 
   if (options?.expectedFormat !== undefined) {
@@ -227,22 +342,61 @@ export function decryptExportBundle<T = unknown>(
   if (salt.length < 8 || iv.length !== IV_BYTES || tag.length !== TAG_BYTES) {
     throw new Error('Export bundle cryptographic parameters are malformed');
   }
+  return {
+    format: b.format,
+    kdf: b.kdf,
+    salt,
+    iv,
+    tag,
+    ciphertext: Buffer.from(b.ciphertext, 'base64'),
+  };
+}
 
+export function decryptExportBundle<T = unknown>(
+  bundle: unknown,
+  passphrase: string,
+  options?: DecryptExportOptions,
+): T {
+  const parsed = parseAndValidateBundle(bundle, options);
   const key =
-    b.kdf === 'scrypt-v2'
-      ? scryptSync(passphrase, salt, KEY_BYTES, SCRYPT_V2_OPTS)
-      : scryptSync(passphrase, salt, KEY_BYTES);
+    parsed.kdf === 'scrypt-v2'
+      ? scryptSync(passphrase, parsed.salt, KEY_BYTES, SCRYPT_V2_OPTS)
+      : scryptSync(passphrase, parsed.salt, KEY_BYTES);
 
   try {
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAAD(Buffer.from(b.format, 'utf8'));
-    decipher.setAuthTag(tag);
-    const plain = Buffer.concat([decipher.update(Buffer.from(b.ciphertext, 'base64')), decipher.final()]).toString(
-      'utf8',
-    );
+    const decipher = createDecipheriv('aes-256-gcm', key, parsed.iv);
+    decipher.setAAD(Buffer.from(parsed.format, 'utf8'));
+    decipher.setAuthTag(parsed.tag);
+    const plain = Buffer.concat([decipher.update(parsed.ciphertext), decipher.final()]).toString('utf8');
     return JSON.parse(plain) as T;
   } catch (err) {
     throw new Error('Failed to decrypt export bundle (wrong passphrase or corrupted file)', { cause: err });
+  } finally {
+    key.fill(0);
+  }
+}
+
+export async function decryptExportBundleAsync<T = unknown>(
+  bundle: unknown,
+  passphrase: string,
+  options?: DecryptExportOptions,
+): Promise<T> {
+  const parsed = parseAndValidateBundle(bundle, options);
+  const key =
+    parsed.kdf === 'scrypt-v2'
+      ? await scryptAsync(passphrase, parsed.salt, KEY_BYTES, SCRYPT_V2_OPTS)
+      : await scryptAsync(passphrase, parsed.salt, KEY_BYTES);
+
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key, parsed.iv);
+    decipher.setAAD(Buffer.from(parsed.format, 'utf8'));
+    decipher.setAuthTag(parsed.tag);
+    const plain = Buffer.concat([decipher.update(parsed.ciphertext), decipher.final()]).toString('utf8');
+    return JSON.parse(plain) as T;
+  } catch (err) {
+    throw new Error('Failed to decrypt export bundle (wrong passphrase or corrupted file)', { cause: err });
+  } finally {
+    key.fill(0);
   }
 }
 
@@ -328,23 +482,40 @@ export class EncryptedSecretMapStore<
     this.fileMode = options.fileMode ?? FILE_MODE;
   }
 
-  private aadContext(id: string, field: string): string {
+  private legacyAadContext(id: string, field: string): string {
     return `${this.aadPrefix}:${id}:${field}`;
   }
 
-  private loadRaw(): EncryptedSecretMapFile {
-    const data = readJson<EncryptedSecretMapFile>(this.filePath, { version: 2, secrets: {} });
-    if (!data || typeof data !== 'object' || typeof data.secrets !== 'object' || data.secrets === null) {
-      return { version: 2, secrets: {} };
+  private aadContext(id: string, field: string): string {
+    // Use unambiguous JSON tuple AAD when id/field contains ':' to prevent delimiter collisions,
+    // while keeping standard '<prefix>:<id>:<field>' wire-compatible for normal IDs.
+    if (id.includes(':') || field.includes(':')) {
+      return JSON.stringify([this.aadPrefix, id, field]);
     }
-    return { version: 2, secrets: data.secrets };
+    return this.legacyAadContext(id, field);
+  }
+
+  private loadRaw(): EncryptedSecretMapFile {
+    const data = readJson<unknown>(this.filePath, { version: 2, secrets: {} });
+    const secrets = Object.create(null) as Record<string, StoredSecretEntry>;
+    if (isPlainObject(data) && isPlainObject(data.secrets)) {
+      for (const [id, entry] of Object.entries(data.secrets)) {
+        if (!isPlainObject(entry)) continue;
+        const safeEntry = Object.create(null) as StoredSecretEntry;
+        for (const [field, val] of Object.entries(entry)) {
+          if (val !== undefined) safeEntry[field] = val as StoredSecretValue;
+        }
+        secrets[id] = safeEntry;
+      }
+    }
+    return { version: 2, secrets };
   }
 
   private saveEncrypted(data: EncryptedSecretMapFile): void {
-    const encrypted: Record<string, StoredSecretEntry> = {};
+    const encrypted = Object.create(null) as Record<string, StoredSecretEntry>;
     for (const [id, entry] of Object.entries(data.secrets)) {
-      if (!entry || typeof entry !== 'object') continue;
-      const outEntry: StoredSecretEntry = {};
+      if (!isPlainObject(entry)) continue;
+      const outEntry = Object.create(null) as StoredSecretEntry;
       for (const [field, val] of Object.entries(entry)) {
         if (val === undefined) continue;
         if (isSecretEnvelope(val)) {
@@ -365,15 +536,34 @@ export class EncryptedSecretMapStore<
   }
 
   get(id: string): TEntry | undefined {
-    const raw = this.loadRaw().secrets[id];
-    if (!raw || typeof raw !== 'object') return undefined;
-    const out = decryptFieldMap(this.vault, raw, (field) => this.aadContext(id, field));
+    const secrets = this.loadRaw().secrets;
+    const raw = Object.hasOwn(secrets, id) ? secrets[id] : undefined;
+    if (!isPlainObject(raw)) return undefined;
+    const out: Record<string, string> = {};
+    for (const [field, val] of Object.entries(raw)) {
+      if (isSecretEnvelope(val)) {
+        const primary = this.aadContext(id, field);
+        const legacy = this.legacyAadContext(id, field);
+        try {
+          out[field] = this.vault.decrypt(val, primary);
+        } catch (err) {
+          if (primary !== legacy) {
+            out[field] = this.vault.decrypt(val, legacy);
+          } else {
+            throw err;
+          }
+        }
+      } else if (typeof val === 'string') {
+        out[field] = val;
+      }
+    }
     return Object.keys(out).length > 0 ? (out as TEntry) : undefined;
   }
 
   set(id: string, patch: Partial<TEntry>): void {
     const data = this.loadRaw();
-    const existing: StoredSecretEntry = { ...(data.secrets[id] ?? {}) };
+    const prevEntry = Object.hasOwn(data.secrets, id) ? data.secrets[id]! : undefined;
+    const existing = Object.assign(Object.create(null), prevEntry) as StoredSecretEntry;
     for (const [field, val] of Object.entries(patch)) {
       if (val === undefined) {
         delete existing[field];
@@ -391,7 +581,7 @@ export class EncryptedSecretMapStore<
 
   delete(id: string): void {
     const data = this.loadRaw();
-    if (!(id in data.secrets)) return;
+    if (!Object.hasOwn(data.secrets, id)) return;
     delete data.secrets[id];
     this.saveEncrypted(data);
   }
