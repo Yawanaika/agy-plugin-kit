@@ -1,6 +1,6 @@
 {
   "name": "agy-plugin-kit",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Shared core utilities for Google Antigravity (AGY) plugins and MCP Apps: AES-256-GCM credential vault, secret redaction, rotating audit log, SHA-256 challenge guard, atomic file IO & locks, MCP server/roots/HTML helpers, cross-platform atomic plugin CLI, and SEP-1865 MCP App bridge.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

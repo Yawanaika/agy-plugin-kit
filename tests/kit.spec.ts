@@ -227,6 +227,9 @@ describe('mcp helpers', () => {
     expect(normalizeProjectKey('')).toBe('');
     expect(normalizeProjectKey('*')).toBe(GLOBAL_PROJECT_KEY);
     expect(normalizeProjectKey('C:\\Users\\Alice\\Proj\\', { platform: 'win32' })).toBe('c:/users/alice/proj');
+    // Windows-style historical grant path evaluated on POSIX must not resolve relative to process.cwd()
+    expect(normalizeProjectKey('C:\\Users\\Alice\\Workspace')).toBe('c:/users/alice/workspace');
+    expect(normalizeProjectKey('c:/users/alice/workspace/subapp')).toBe('c:/users/alice/workspace/subapp');
 
     const keys = ['/workspace', '/workspace/app', '/workspace/app-other'];
     expect(matchDeepestAncestorKey(keys, '/workspace/app/src/index.ts', { realpath: false })).toBe('/workspace/app');

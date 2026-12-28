@@ -2,6 +2,11 @@
 
 All notable changes to `agy-plugin-kit` will be documented in this file.
 
+## [1.2.2] - 2026-12-28
+
+### Fixed
+- **`mcp`**: Prevented `normalizeProjectKey` from passing Windows-style drive paths (`C:\...`) through POSIX `resolveRealpathWithAncestor` (which previously walked up to `'.'` and prefixed `process.cwd()` when evaluating historical Windows grant keys on macOS/Linux).
+
 ## [1.2.1] - 2026-12-28
 
 ### Security & Bug Fixes

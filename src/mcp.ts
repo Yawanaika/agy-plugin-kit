@@ -37,6 +37,7 @@ function realpathNative(p: string): string {
  * and rejoins the remaining trailing segments (so `/tmp/proj/new-sub` resolves to `/private/tmp/proj/new-sub`).
  */
 function resolveRealpathWithAncestor(resolved: string): string {
+  if (!path.isAbsolute(resolved)) return resolved;
   try {
     return realpathNative(resolved);
   } catch {
@@ -45,7 +46,7 @@ function resolveRealpathWithAncestor(resolved: string): string {
     let cur = resolved;
     while (true) {
       const parent = path.dirname(cur);
-      if (parent === cur) return resolved;
+      if (parent === cur || !path.isAbsolute(parent)) return resolved;
       suffix.push(path.basename(cur));
       cur = parent;
       try {
@@ -139,17 +140,19 @@ export function normalizeProjectKey(raw: string, options?: NormalizeProjectKeyOp
   const isWin = platform === 'win32';
   const useRealpath = options?.realpath !== false && platform === process.platform;
 
+  const isWinStyleOnPosix = !isWin && /^[a-zA-Z]:[\\/]/.test(trimmed);
+
   let resolved: string;
   if (isWin) {
     resolved = path.win32.resolve(trimmed);
-  } else if (/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+  } else if (isWinStyleOnPosix) {
     // Handle Windows-style path even when evaluated on POSIX (e.g. historical grants or tests)
     resolved = path.win32.normalize(trimmed);
   } else {
     resolved = path.resolve(trimmed);
   }
 
-  if (useRealpath) {
+  if (useRealpath && !isWinStyleOnPosix) {
     resolved = resolveRealpathWithAncestor(resolved);
   }
 
