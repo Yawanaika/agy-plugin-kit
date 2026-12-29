@@ -2,6 +2,11 @@
 
 All notable changes to `agy-plugin-kit` will be documented in this file.
 
+## [1.2.3] - 2026-12-29
+
+### Changed
+- **Release Workflow**: Updated `.github/workflows/release.yml` to automatically extract the matching version section from `CHANGELOG.md` (with `**Full Changelog**` compare link and `--generate-notes` fallback) when creating or updating GitHub Releases.
+
 ## [1.2.2] - 2026-12-28
 
 ### Fixed
