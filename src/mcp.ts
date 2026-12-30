@@ -131,16 +131,28 @@ export interface NormalizeProjectKeyOptions {
  * - Resolves symlinks (e.g. macOS `/var` -> `/private/var`) when target exists.
  * - Normalizes Windows backslashes and lowercases drive letters/paths on Windows.
  */
+function stripWinExtendedPrefix(rawPath: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(rawPath)) {
+    return '\\\\' + rawPath.slice(8);
+  }
+  if (rawPath.startsWith('\\\\?\\')) {
+    return rawPath.slice(4);
+  }
+  return rawPath;
+}
+
 export function normalizeProjectKey(raw: string, options?: NormalizeProjectKeyOptions): string {
-  const trimmed = raw.trim();
+  let trimmed = raw.trim();
   if (trimmed === '') return '';
   if (trimmed === GLOBAL_PROJECT_KEY) return GLOBAL_PROJECT_KEY;
+
+  trimmed = expandLeadingTilde(stripWinExtendedPrefix(trimmed));
 
   const platform = options?.platform ?? process.platform;
   const isWin = platform === 'win32';
   const useRealpath = options?.realpath !== false && platform === process.platform;
 
-  const isWinStyleOnPosix = !isWin && /^[a-zA-Z]:[\\/]/.test(trimmed);
+  const isWinStyleOnPosix = !isWin && (/^[a-zA-Z]:[\\/]/.test(trimmed) || /^\\\\[^\\]/.test(trimmed));
 
   let resolved: string;
   if (isWin) {
@@ -153,7 +165,7 @@ export function normalizeProjectKey(raw: string, options?: NormalizeProjectKeyOp
   }
 
   if (useRealpath && !isWinStyleOnPosix) {
-    resolved = resolveRealpathWithAncestor(resolved);
+    resolved = stripWinExtendedPrefix(resolveRealpathWithAncestor(resolved));
   }
 
   let normalized = resolved.replace(/\\/g, '/');
@@ -161,7 +173,7 @@ export function normalizeProjectKey(raw: string, options?: NormalizeProjectKeyOp
   while (normalized.length > 1 && normalized.endsWith('/') && !/^[a-zA-Z]:\/$/.test(normalized)) {
     normalized = normalized.slice(0, -1);
   }
-  if (isWin || /^[a-zA-Z]:\//.test(normalized)) {
+  if (isWin || isWinStyleOnPosix || /^[a-zA-Z]:\//.test(normalized)) {
     normalized = normalized.toLowerCase();
   }
   return normalized;
@@ -230,6 +242,7 @@ export function createRootsResolver(
 ): RootsResolver {
   const ttlMs = options?.ttlMs ?? 10_000;
   const timeoutMs = options?.timeoutMs ?? 1_500;
+  const failureBackoffMs = Math.min(ttlMs, 2_000);
   let cached: { roots: string[]; expiresAt: number } | null = null;
   let lastKnownRoots: string[] = [];
   let generation = 0;
@@ -238,7 +251,11 @@ export function createRootsResolver(
   const fetchOnce = async (gen: number): Promise<string[]> => {
     try {
       const caps = server.getClientCapabilities();
-      if (!caps?.roots) {
+      if (caps === undefined) {
+        // Pre-handshake: do not cache empty roots before client capabilities are negotiated
+        return [];
+      }
+      if (!caps.roots) {
         if (gen === generation) {
           lastKnownRoots = [];
           cached = { roots: [], expiresAt: Date.now() + ttlMs };
@@ -260,7 +277,10 @@ export function createRootsResolver(
       if (timer) clearTimeout(timer);
 
       if (timedOut || !res || !Array.isArray(res.roots)) {
-        // Retain last known roots on transient timeout so workspace confinement does not silently drop
+        // Retain last known roots on transient timeout and apply short failure backoff
+        if (gen === generation && failureBackoffMs > 0) {
+          cached = { roots: [...lastKnownRoots], expiresAt: Date.now() + failureBackoffMs };
+        }
         return [...lastKnownRoots];
       }
       const paths: string[] = [];
@@ -278,6 +298,9 @@ export function createRootsResolver(
       }
       return unique;
     } catch {
+      if (gen === generation && failureBackoffMs > 0) {
+        cached = { roots: [...lastKnownRoots], expiresAt: Date.now() + failureBackoffMs };
+      }
       return [...lastKnownRoots];
     }
   };
@@ -383,7 +406,8 @@ export function createAppHtmlReader(defaultPath: string, envVarName: string, app
 
   return () => {
     const override = process.env[envVarName]?.trim();
-    const filePath = override && override !== '' ? override : defaultPath;
+    const filePath =
+      override && override !== '' && !UNEXPANDED_PLACEHOLDER_RE.test(override) ? override : defaultPath;
     try {
       const stat = fs.statSync(filePath);
       if (
@@ -567,7 +591,7 @@ export function createAppErr(
   extra?: Record<string, unknown>,
   options?: { isError?: boolean },
 ): McpToolJsonResponse {
-  const payload: Record<string, unknown> = { ok: false, code, error, ...(extra ?? {}) };
+  const payload: Record<string, unknown> = { ...(extra ?? {}), ok: false, code, error };
   return {
     isError: options?.isError !== false,
     content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -586,8 +610,12 @@ export function createModelJsonResult(
   const text = trunc.truncated
     ? `${trunc.text}\n\n... [truncated ${trunc.originalBytes - trunc.keptBytes} bytes]`
     : trunc.text;
+  const includeStructured =
+    options?.includeStructuredContent === false
+      ? false
+      : options?.includeStructuredContent === true || !trunc.truncated;
   return {
     content: [{ type: 'text', text }],
-    ...(options?.includeStructuredContent === false ? {} : { structuredContent: payload }),
+    ...(includeStructured ? { structuredContent: payload } : {}),
   };
 }

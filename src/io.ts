@@ -9,8 +9,12 @@ export const DIR_MODE = 0o700;
 export const FILE_MODE = 0o600;
 export const DEFAULT_AUDIT_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB
 
-const ensuredDirs = new Map<string, number>();
-const MAX_ENSURED_DIRS = 2048;
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(sleepBuf, 0, 0, ms);
+}
 
 export function chmodBestEffort(target: string, mode: number): void {
   try {
@@ -22,17 +26,12 @@ export function chmodBestEffort(target: string, mode: number): void {
 
 export function ensureDir(dir: string, mode = DIR_MODE): void {
   const resolved = path.resolve(dir);
-  if (!fs.existsSync(resolved)) {
-    fs.mkdirSync(resolved, { recursive: true, mode });
-    chmodBestEffort(resolved, mode);
-    if (ensuredDirs.size >= MAX_ENSURED_DIRS) ensuredDirs.clear();
-    ensuredDirs.set(resolved, mode);
+  if (fs.existsSync(resolved)) {
     return;
   }
-  if (ensuredDirs.get(resolved) !== mode) {
+  const created = fs.mkdirSync(resolved, { recursive: true, mode });
+  if (created !== undefined) {
     chmodBestEffort(resolved, mode);
-    if (ensuredDirs.size >= MAX_ENSURED_DIRS) ensuredDirs.clear();
-    ensuredDirs.set(resolved, mode);
   }
 }
 
@@ -51,10 +50,7 @@ function readFileWithWindowsRetry(filePath: string): string {
       lastErr = err;
       const code = (err as NodeJS.ErrnoException)?.code;
       if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
-        const end = Date.now() + 25 * (i + 1);
-        while (Date.now() < end) {
-          // spin briefly
-        }
+        sleepSync(25 * (i + 1));
         continue;
       }
       throw err;
@@ -100,11 +96,8 @@ export function renameWithWindowsRetry(src: string, dest: string): void {
       lastErr = err;
       const code = (err as NodeJS.ErrnoException)?.code;
       if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
-        // Brief busy-wait retry for transient antivirus/indexer locks on Windows
-        const end = Date.now() + 25 * (i + 1);
-        while (Date.now() < end) {
-          // spin briefly
-        }
+        // Brief sleep retry for transient antivirus/indexer locks on Windows
+        sleepSync(25 * (i + 1));
         continue;
       }
       throw err;
@@ -149,7 +142,80 @@ export interface AppendJsonlOptions {
   maxBytes?: number;
 }
 
+function tryAcquireSyncLock(lockPath: string, token: string, timeoutMs: number, staleMs: number): boolean {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', FILE_MODE);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, ts: Date.now() }) + '\n', 'utf8');
+      } catch (writeErr) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+        try {
+          fs.rmSync(lockPath, { force: true });
+        } catch {
+          // ignore
+        }
+        throw writeErr;
+      }
+      fs.closeSync(fd);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') return false;
+      try {
+        const lstat = fs.lstatSync(lockPath);
+        if (lstat.isSymbolicLink()) return false;
+        const ageMs = Date.now() - lstat.mtimeMs;
+        const meta = readLockMetadata(lockPath);
+        const deadHolder = typeof meta?.pid === 'number' && isPidDead(meta.pid);
+        if ((staleMs > 0 && ageMs > staleMs) || deadHolder) {
+          const staleTmp = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString('hex')}`;
+          try {
+            renameWithWindowsRetry(lockPath, staleTmp);
+            try {
+              fs.rmSync(staleTmp, { force: true });
+            } catch {
+              // ignore cleanup error
+            }
+          } catch {
+            // another contender already reaped it
+          }
+        }
+      } catch {
+        // lock disappeared
+      }
+      if (Date.now() >= deadline) return false;
+      sleepSync(15);
+    }
+  }
+}
+
+function releaseSyncLock(lockPath: string, token: string): void {
+  try {
+    const lstat = fs.lstatSync(lockPath);
+    if (lstat.isSymbolicLink()) return;
+    const meta = readLockMetadata(lockPath);
+    if (meta?.token === token) {
+      fs.rmSync(lockPath, { force: true });
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function appendJsonl(filePath: string, record: unknown, options?: AppendJsonlOptions | number): void {
+  if (record === undefined) {
+    throw new Error('appendJsonl: record must not be undefined');
+  }
+  const serialized = JSON.stringify(record);
+  if (serialized === undefined) {
+    throw new Error('appendJsonl: record is not JSON-serializable');
+  }
+
   const opts: AppendJsonlOptions =
     typeof options === 'number' ? { mode: options } : (options ?? {});
   const mode = opts.mode ?? FILE_MODE;
@@ -158,33 +224,48 @@ export function appendJsonl(filePath: string, record: unknown, options?: AppendJ
   const dir = path.dirname(filePath);
   ensureDir(dir);
 
-  const line = JSON.stringify(record) + '\n';
+  const line = serialized + '\n';
   const lineBytes = Buffer.byteLength(line, 'utf8');
 
   if (maxBytes > 0) {
+    let needsRotation = false;
     try {
       const stat = fs.statSync(filePath);
-      if (stat.size > 0 && stat.size + lineBytes > maxBytes) {
-        const rotated = `${filePath}.1`;
+      needsRotation = stat.size > 0 && stat.size + lineBytes > maxBytes;
+    } catch {
+      // file does not exist yet
+    }
+    if (needsRotation) {
+      const rotLockPath = `${filePath}.rot.lock`;
+      const rotToken = randomBytes(8).toString('hex');
+      if (tryAcquireSyncLock(rotLockPath, rotToken, 500, 5_000)) {
         try {
-          // On POSIX rename atomically replaces rotated without pre-deleting it; on Windows use retry helper
-          renameWithWindowsRetry(filePath, rotated);
-          chmodBestEffort(rotated, mode);
-        } catch {
-          // Fallback on Windows if target couldn't be overwritten directly
-          if (process.platform === 'win32') {
+          const curStat = fs.statSync(filePath);
+          if (curStat.size > 0 && curStat.size + lineBytes > maxBytes) {
+            const rotated = `${filePath}.1`;
             try {
-              fs.rmSync(rotated, { force: true });
+              // On POSIX rename atomically replaces rotated without pre-deleting it; on Windows use retry helper
               renameWithWindowsRetry(filePath, rotated);
               chmodBestEffort(rotated, mode);
             } catch {
-              // ignore race during rotation
+              // Fallback on Windows if target couldn't be overwritten directly
+              if (process.platform === 'win32') {
+                try {
+                  fs.rmSync(rotated, { force: true });
+                  renameWithWindowsRetry(filePath, rotated);
+                  chmodBestEffort(rotated, mode);
+                } catch {
+                  // ignore race during rotation
+                }
+              }
             }
           }
+        } catch {
+          // file already rotated or removed by another writer
+        } finally {
+          releaseSyncLock(rotLockPath, rotToken);
         }
       }
-    } catch {
-      // file does not exist yet
     }
   }
 
@@ -203,6 +284,8 @@ export interface ReadJsonlTailOptions<T> {
   maxScanLines?: number;
   /** Chunk size in bytes for reverse reads (default 64 KiB). */
   chunkBytes?: number;
+  /** Safety cap on single-line byte length to avoid unbounded memory growth on newline-free files (default 4 MiB). */
+  maxLineBytes?: number;
   /** Return newest-first when true, oldest-first (chronological) when false (default false). */
   newestFirst?: boolean;
 }
@@ -218,6 +301,7 @@ export function readJsonlTail<T>(filePath: string, limitOrOpts: number | ReadJso
   if (limit <= 0) return [];
   const maxScanLines = opts.maxScanLines ?? Math.max(limit * 20, 10_000);
   const chunkBytes = Math.max(4096, opts.chunkBytes ?? 64 * 1024);
+  const maxLineBytes = opts.maxLineBytes ?? 4 * 1024 * 1024;
 
   let fd: number;
   try {
@@ -229,10 +313,33 @@ export function readJsonlTail<T>(filePath: string, limitOrOpts: number | ReadJso
   const collectedNewestFirst: T[] = [];
   let scannedLines = 0;
 
+  const processLine = (rawLine: string): boolean => {
+    const line = rawLine.trim();
+    if (!line) return false;
+    if (scannedLines >= maxScanLines) return true;
+    scannedLines += 1;
+    if (maxLineBytes > 0 && Buffer.byteLength(line, 'utf8') > maxLineBytes) {
+      return scannedLines >= maxScanLines;
+    }
+    try {
+      const parsed = JSON.parse(line) as T;
+      if (!opts.filter || opts.filter(parsed)) {
+        collectedNewestFirst.push(parsed);
+        if (collectedNewestFirst.length >= limit) return true;
+      }
+    } catch {
+      // skip malformed JSONL lines
+    }
+    return scannedLines >= maxScanLines;
+  };
+
   try {
     const stat = fs.fstatSync(fd);
     let pos = stat.size;
-    let carry = Buffer.alloc(0);
+    // Accumulate newline-free tail chunks in reverse order to avoid O(N^2) Buffer.concat
+    let carryChunks: Buffer[] = [];
+    let carryBytes = 0;
+    let carryOverflow = false;
 
     while (pos > 0 && collectedNewestFirst.length < limit && scannedLines < maxScanLines) {
       const readSize = Math.min(chunkBytes, pos);
@@ -240,53 +347,64 @@ export function readJsonlTail<T>(filePath: string, limitOrOpts: number | ReadJso
       const chunk = Buffer.allocUnsafe(readSize);
       const bytesRead = fs.readSync(fd, chunk, 0, readSize, pos);
       const slice = chunk.subarray(0, bytesRead);
-      const combined = carry.length > 0 ? Buffer.concat([slice, carry]) : slice;
 
       // Split on raw 0x0A ('\n') byte BEFORE UTF-8 decoding so multi-byte characters spanning
       // chunk boundaries are never corrupted into U+FFFD replacement characters.
-      let decodeBuf: Buffer;
-      if (pos > 0) {
-        const firstNl = combined.indexOf(0x0a);
-        if (firstNl === -1) {
-          carry = Buffer.from(combined);
-          continue;
+      const firstNl = slice.indexOf(0x0a);
+      if (pos > 0 && firstNl === -1) {
+        if (!carryOverflow) {
+          carryBytes += slice.length;
+          if (maxLineBytes > 0 && carryBytes > maxLineBytes) {
+            carryOverflow = true;
+            carryChunks = [];
+          } else {
+            carryChunks.push(slice);
+          }
         }
-        carry = Buffer.from(combined.subarray(0, firstNl));
-        decodeBuf = combined.subarray(firstNl + 1);
-      } else {
-        carry = Buffer.alloc(0);
-        decodeBuf = combined;
+        continue;
       }
 
-      const parts = decodeBuf.toString('utf8').split(/\r?\n/);
+      const lastNl = firstNl === -1 ? -1 : slice.lastIndexOf(0x0a);
+      const tailPart = lastNl === -1 ? slice : slice.subarray(lastNl + 1);
 
-      for (let i = parts.length - 1; i >= 0; i -= 1) {
-        const line = parts[i]?.trim();
-        if (!line) continue;
+      if (carryOverflow || (maxLineBytes > 0 && tailPart.length + carryBytes > maxLineBytes)) {
         scannedLines += 1;
-        if (scannedLines > maxScanLines) break;
-        try {
-          const parsed = JSON.parse(line) as T;
-          if (!opts.filter || opts.filter(parsed)) {
-            collectedNewestFirst.push(parsed);
-            if (collectedNewestFirst.length >= limit) break;
-          }
-        } catch {
-          // skip malformed JSONL lines
-        }
+      } else if (tailPart.length > 0 || carryChunks.length > 0) {
+        const lineBuf =
+          carryChunks.length === 0 ? tailPart : Buffer.concat([tailPart, ...carryChunks.reverse()]);
+        processLine(lineBuf.toString('utf8'));
       }
-    }
+      carryChunks = [];
+      carryBytes = 0;
+      carryOverflow = false;
 
-    if (pos === 0 && carry.length > 0 && collectedNewestFirst.length < limit && scannedLines < maxScanLines) {
-      const line = carry.toString('utf8').trim();
-      if (line) {
-        try {
-          const parsed = JSON.parse(line) as T;
-          if (!opts.filter || opts.filter(parsed)) {
-            collectedNewestFirst.push(parsed);
+      if (collectedNewestFirst.length >= limit || scannedLines >= maxScanLines) break;
+
+      if (lastNl !== -1) {
+        if (pos > 0) {
+          if (firstNl < lastNl) {
+            const middle = slice.subarray(firstNl + 1, lastNl);
+            const parts = middle.toString('utf8').split(/\r?\n/);
+            for (let i = parts.length - 1; i >= 0; i -= 1) {
+              if (processLine(parts[i]!)) break;
+            }
           }
-        } catch {
-          // skip malformed
+          if (collectedNewestFirst.length >= limit || scannedLines >= maxScanLines) break;
+          if (firstNl > 0) {
+            const headPart = slice.subarray(0, firstNl);
+            if (maxLineBytes > 0 && headPart.length > maxLineBytes) {
+              carryOverflow = true;
+            } else {
+              carryChunks = [headPart];
+              carryBytes = headPart.length;
+            }
+          }
+        } else if (lastNl > 0) {
+          const remaining = slice.subarray(0, lastNl);
+          const parts = remaining.toString('utf8').split(/\r?\n/);
+          for (let i = parts.length - 1; i >= 0; i -= 1) {
+            if (processLine(parts[i]!)) break;
+          }
         }
       }
     }
@@ -379,36 +497,121 @@ export async function withFileLock<T>(
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== 'EEXIST') throw err;
 
-      // Check for stale lock or crashed PID
+      // Check for symlink, stale lock, or crashed PID
+      let fastRetry = false;
+      let lstat: fs.Stats | null = null;
       try {
-        const stat = fs.statSync(lockPath);
-        const ageMs = Date.now() - stat.mtimeMs;
-        const meta = readLockMetadata(lockPath);
-        const deadHolder = typeof meta?.pid === 'number' && isPidDead(meta.pid);
-        if (ageMs > staleMs || deadHolder) {
-          // Atomically move the stale lock aside so only one contender reaps it
-          const staleTmp = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString('hex')}`;
-          try {
-            fs.renameSync(lockPath, staleTmp);
-            try {
-              fs.rmSync(staleTmp, { force: true });
-            } catch {
-              // ignore cleanup error
-            }
-            continue;
-          } catch {
-            // another contender already reaped or replaced it
-          }
-        }
+        lstat = fs.lstatSync(lockPath);
       } catch {
         // lock already disappeared
-        continue;
+        fastRetry = true;
+      }
+
+      if (lstat !== null) {
+        if (lstat.isSymbolicLink()) {
+          throw new Error(`Refusing to use symbolic link as lock file: ${lockPath}`);
+        }
+        const ageMs = Date.now() - lstat.mtimeMs;
+        const meta = readLockMetadata(lockPath);
+        const deadHolder = typeof meta?.pid === 'number' && isPidDead(meta.pid);
+        if ((staleMs > 0 && ageMs > staleMs) || deadHolder) {
+          const observedIno = lstat.ino;
+          const observedMtimeMs = lstat.mtimeMs;
+          const observedToken = meta?.token;
+          const reapLockPath = `${lockPath}.reap`;
+          const reapToken = randomBytes(8).toString('hex');
+          const REAP_STALE_MS = 5_000;
+
+          let reapAcquired = false;
+          try {
+            const rfd = fs.openSync(reapLockPath, 'wx', FILE_MODE);
+            try {
+              fs.writeFileSync(
+                rfd,
+                JSON.stringify({ pid: process.pid, token: reapToken, ts: Date.now() }) + '\n',
+                'utf8',
+              );
+            } catch (writeErr) {
+              try {
+                fs.closeSync(rfd);
+              } catch {
+                // ignore
+              }
+              try {
+                fs.rmSync(reapLockPath, { force: true });
+              } catch {
+                // ignore
+              }
+              throw writeErr;
+            }
+            fs.closeSync(rfd);
+            reapAcquired = true;
+          } catch (reapOpenErr) {
+            if ((reapOpenErr as NodeJS.ErrnoException)?.code === 'EEXIST') {
+              try {
+                const rlstat = fs.lstatSync(reapLockPath);
+                if (!rlstat.isSymbolicLink()) {
+                  const rmeta = readLockMetadata(reapLockPath);
+                  const rdead = typeof rmeta?.pid === 'number' && isPidDead(rmeta.pid);
+                  if (Date.now() - rlstat.mtimeMs > REAP_STALE_MS || rdead) {
+                    const rtmp = `${reapLockPath}.stale.${process.pid}.${randomBytes(4).toString('hex')}`;
+                    renameWithWindowsRetry(reapLockPath, rtmp);
+                    try {
+                      fs.rmSync(rtmp, { force: true });
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+
+          if (reapAcquired) {
+            try {
+              const reStat = fs.lstatSync(lockPath);
+              if (reStat.isSymbolicLink()) {
+                throw new Error(`Refusing to use symbolic link as lock file: ${lockPath}`);
+              }
+              const reMeta = readLockMetadata(lockPath);
+              const sameToken =
+                observedToken !== undefined ? reMeta?.token === observedToken : reMeta?.token === undefined;
+              const sameInode =
+                observedIno !== 0 && reStat.ino !== 0
+                  ? reStat.ino === observedIno
+                  : reStat.mtimeMs === observedMtimeMs;
+              const reAgeMs = Date.now() - reStat.mtimeMs;
+              const reDeadHolder = typeof reMeta?.pid === 'number' && isPidDead(reMeta.pid);
+              const stillStale = (staleMs > 0 && reAgeMs > staleMs) || reDeadHolder;
+              if (stillStale && sameToken && sameInode) {
+                const staleTmp = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString('hex')}`;
+                renameWithWindowsRetry(lockPath, staleTmp);
+                try {
+                  fs.rmSync(staleTmp, { force: true });
+                } catch {
+                  // ignore cleanup error
+                }
+                fastRetry = true;
+              }
+            } catch (reapErr) {
+              if (reapErr instanceof Error && reapErr.message.includes('symbolic link')) {
+                throw reapErr;
+              }
+              // lock disappeared or another contender already replaced it
+              fastRetry = true;
+            } finally {
+              releaseSyncLock(reapLockPath, reapToken);
+            }
+          }
+        }
       }
 
       if (Date.now() >= deadline) {
         throw new Error(`Timed out acquiring lock: ${lockPath}`);
       }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      await new Promise((resolve) => setTimeout(resolve, fastRetry ? Math.min(5, pollMs) : pollMs));
     }
   }
 
@@ -417,6 +620,8 @@ export async function withFileLock<T>(
     const intervalMs = Math.max(500, Math.floor(staleMs / 3));
     heartbeat = setInterval(() => {
       try {
+        const lstat = fs.lstatSync(lockPath);
+        if (lstat.isSymbolicLink()) return;
         const meta = readLockMetadata(lockPath);
         if (meta?.token === ownToken) {
           const now = new Date();
@@ -433,14 +638,6 @@ export async function withFileLock<T>(
     return await fn();
   } finally {
     if (heartbeat) clearInterval(heartbeat);
-    try {
-      // Only unlink if the lock file still belongs to this holder
-      const meta = readLockMetadata(lockPath);
-      if (meta?.token === ownToken) {
-        fs.rmSync(lockPath, { force: true });
-      }
-    } catch {
-      // ignore
-    }
+    releaseSyncLock(lockPath, ownToken);
   }
 }

@@ -46,7 +46,11 @@ export class JsonStateStore<T extends object> {
   }
 
   get(): T {
-    const raw = readJson<unknown>(this.filePath, this.defaults());
+    const raw = readJson<unknown>(this.filePath, undefined);
+    if (raw === undefined) {
+      const defaults = this.defaults();
+      return this.sanitize ? this.sanitize(defaults) : defaults;
+    }
     const safeRaw = isPlainObject(raw) ? (raw as Partial<T>) : {};
     if (this.sanitize) {
       return this.sanitize(safeRaw);
@@ -143,8 +147,20 @@ export class ProjectConfigStore<T extends object> {
   }
 
   patch(projectPath: string, update: Partial<T>): T {
-    const prev = this.get(projectPath);
-    return this.set(projectPath, { ...prev, ...update });
+    const key = normalizeProjectKey(projectPath);
+    if (!key) throw new Error('projectPath must not be empty');
+    const data = this.load();
+    const raw = Object.hasOwn(data.configs, key) ? data.configs[key] : undefined;
+    const prev = isPlainObject(raw)
+      ? this.sanitize
+        ? this.sanitize(raw as Partial<T>)
+        : { ...this.defaults(), ...(raw as Partial<T>) }
+      : this.defaults();
+    const next = { ...prev, ...update };
+    const saved = this.sanitize ? this.sanitize(next) : next;
+    data.configs[key] = saved;
+    this.save(data);
+    return saved;
   }
 
   delete(projectPath: string): boolean {

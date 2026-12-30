@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '@modelcontextprotocol/ext-apps';
 import {
   appendJsonl,
   ChallengeStore,
@@ -19,6 +20,7 @@ import {
   encryptExportBundle,
   encryptExportBundleAsync,
   encryptFieldMap,
+  ensureDir,
   FileSecretVault,
   GLOBAL_PROJECT_KEY,
   isSecretEnvelope,
@@ -863,5 +865,615 @@ describe('v1.2.x security & correctness regressions', () => {
     expect(truncateUtf8('你好世界', Number.NaN).text).toBe('');
     expect(parseCliFlag(['--data-dir', '--verbose'], '--data-dir')).toBeUndefined();
     expect(parseCliFlag(['--data-dir=${PLUGIN_DATA}/sub'], '--data-dir')).toBeUndefined();
+  });
+});
+
+describe('v1.2.3+ security, concurrency, and performance regressions', () => {
+  it('hardens withFileLock against symlinks, staleMs<=0, and concurrent stale reaping races', async () => {
+    const dir = mkTmp();
+
+    // Dangling symlink must throw explicitly instead of looping indefinitely
+    const danglingLink = path.join(dir, 'dangling.lock');
+    fs.symlinkSync(path.join(dir, 'nonexistent-target'), danglingLink);
+    await expect(
+      withFileLock(danglingLink, () => 'never', { timeoutMs: 200, pollMs: 10 }),
+    ).rejects.toThrow(/symbolic link/i);
+
+    // staleMs <= 0 must NOT reap a live holder's lock by age
+    const liveLock = path.join(dir, 'live.lock');
+    let releaseLive!: () => void;
+    const liveGate = new Promise<void>((r) => {
+      releaseLive = r;
+    });
+    let liveReady!: () => void;
+    const liveReadyP = new Promise<void>((r) => {
+      liveReady = r;
+    });
+    const holder = withFileLock(
+      liveLock,
+      async () => {
+        liveReady();
+        await liveGate;
+        return 'held';
+      },
+      { staleMs: 0, timeoutMs: 2000 },
+    );
+    await liveReadyP;
+    await expect(
+      withFileLock(liveLock, () => 'steal', { staleMs: 0, timeoutMs: 80, pollMs: 15 }),
+    ).rejects.toThrow(/Timed out/i);
+    releaseLive();
+    expect(await holder).toBe('held');
+
+    // Dead PID lock IS reaped even when staleMs === 0
+    const deadLock = path.join(dir, 'dead.lock');
+    fs.writeFileSync(deadLock, JSON.stringify({ pid: 999_999_999, token: 'dead-tok', ts: Date.now() }) + '\n');
+    expect(await withFileLock(deadLock, () => 'reaped-dead', { staleMs: 0, timeoutMs: 1000 })).toBe('reaped-dead');
+    expect(fs.existsSync(`${deadLock}.reap`)).toBe(false);
+
+    // Multiple contenders racing to reap the same expired stale lock must still serialize cleanly
+    const raceLock = path.join(dir, 'race-stale.lock');
+    fs.writeFileSync(raceLock, JSON.stringify({ pid: process.pid, token: 'old-tok', ts: Date.now() - 20_000 }) + '\n');
+    const oldTime = new Date(Date.now() - 20_000);
+    fs.utimesSync(raceLock, oldTime, oldTime);
+
+    let inFlight = 0;
+    let maxOverlap = 0;
+    const results = await Promise.all(
+      [1, 2, 3, 4].map((n) =>
+        withFileLock(
+          raceLock,
+          async () => {
+            inFlight += 1;
+            maxOverlap = Math.max(maxOverlap, inFlight);
+            await new Promise((r) => setTimeout(r, 25));
+            inFlight -= 1;
+            return n;
+          },
+          { staleMs: 500, timeoutMs: 5000, pollMs: 15 },
+        ),
+      ),
+    );
+    expect(results.sort()).toEqual([1, 2, 3, 4]);
+    expect(maxOverlap).toBe(1);
+    expect(fs.existsSync(raceLock)).toBe(false);
+    expect(fs.existsSync(`${raceLock}.reap`)).toBe(false);
+  });
+
+  it('validates appendJsonl serialization, guards rotation, preserves existing dir modes, and bounds readJsonlTail', () => {
+    const dir = mkTmp();
+    const logFile = path.join(dir, 'strict.jsonl');
+
+    // Non-JSON-serializable values must throw without creating the file
+    expect(() => appendJsonl(logFile, undefined)).toThrow(/undefined/i);
+    expect(() => appendJsonl(logFile, () => 'fn')).toThrow(/not JSON-serializable/i);
+    expect(() => appendJsonl(logFile, Symbol('s'))).toThrow(/not JSON-serializable/i);
+    expect(fs.existsSync(logFile)).toBe(false);
+
+    // Rotation leaves no stray .rot.lock
+    for (let i = 0; i < 10; i += 1) {
+      appendJsonl(logFile, { i, data: 'x'.repeat(100) }, { maxBytes: 400 });
+    }
+    expect(fs.existsSync(`${logFile}.1`)).toBe(true);
+    expect(fs.existsSync(`${logFile}.rot.lock`)).toBe(false);
+
+    // ensureDir must NOT silently tighten permissions of an already-existing directory
+    if (process.platform !== 'win32') {
+      const existingDir = path.join(dir, 'shared-existing');
+      fs.mkdirSync(existingDir, { mode: 0o755 });
+      fs.chmodSync(existingDir, 0o755);
+      ensureDir(existingDir, 0o700);
+      expect(fs.statSync(existingDir).mode & 0o777).toBe(0o755);
+
+      const newlyCreated = path.join(dir, 'brand-new-private');
+      ensureDir(newlyCreated, 0o700);
+      expect(fs.statSync(newlyCreated).mode & 0o777).toBe(0o700);
+    }
+
+    // readJsonlTail: multi-chunk long line + oversized line skipping + no trailing newline
+    const longFile = path.join(dir, 'long.jsonl');
+    const longPayload = 'a'.repeat(10_000);
+    fs.writeFileSync(
+      longFile,
+      [
+        JSON.stringify({ id: 'before' }),
+        JSON.stringify({ id: 'oversized', pad: 'z'.repeat(25_000) }),
+        JSON.stringify({ id: 'long-ok', pad: longPayload }),
+        JSON.stringify({ id: 'after' }),
+      ].join('\n'), // intentionally no trailing newline
+      'utf8',
+    );
+    const rows = readJsonlTail<{ id: string; pad?: string }>(longFile, {
+      limit: 10,
+      chunkBytes: 4096,
+      maxLineBytes: 16_000,
+    });
+    expect(rows.map((r) => r.id)).toEqual(['before', 'long-ok', 'after']);
+    expect(rows[1]!.pad).toBe(longPayload);
+
+    // Single-line file with no trailing newline
+    const singleFile = path.join(dir, 'single.jsonl');
+    fs.writeFileSync(singleFile, '{"only":true}', 'utf8');
+    expect(readJsonlTail<{ only: boolean }>(singleFile, 5)).toEqual([{ only: true }]);
+  });
+
+  it('hardens vault null-prototype maps, master key errors, and EncryptedSecretMapStore.dispose', () => {
+    const dir = mkTmp();
+    const vault = new FileSecretVault(dir);
+
+    // encryptFieldMap & decryptFieldMap handle '__proto__' safely via null-prototype output
+    const rawMap = Object.create(null) as Record<string, string>;
+    rawMap['__proto__'] = 'proto-val';
+    rawMap.normal = 'ok';
+    const enc = encryptFieldMap(vault, rawMap, (f) => `ctx:${f}`);
+    expect(Object.getPrototypeOf(enc)).toBeNull();
+    expect(Object.hasOwn(enc, '__proto__')).toBe(true);
+    const dec = decryptFieldMap(vault, enc, (f) => `ctx:${f}`);
+    expect(Object.getPrototypeOf(dec)).toBeNull();
+    expect(Object.hasOwn(dec, '__proto__')).toBe(true);
+    expect(dec['__proto__']).toBe('proto-val');
+    expect(dec.normal).toBe('ok');
+
+    // EncryptedSecretMapStore.get() returns null-prototype map preserving '__proto__' field
+    const sStore = new EncryptedSecretMapStore<Record<string, string | undefined>>(path.join(dir, 'map.json'), {
+      aadPrefix: 'proto-test',
+      vault,
+    });
+    const patch = Object.create(null) as Record<string, string>;
+    patch['__proto__'] = 'nested-proto-secret';
+    patch.token = 'tok-1';
+    sStore.set('rec1', patch);
+    const loaded = sStore.get('rec1')!;
+    expect(Object.getPrototypeOf(loaded)).toBeNull();
+    expect(Object.hasOwn(loaded, '__proto__')).toBe(true);
+    expect(loaded['__proto__']).toBe('nested-proto-secret');
+    expect(loaded.token).toBe('tok-1');
+
+    // Missing master key error is NOT masked as generic decryption failure
+    const missingVault = new FileSecretVault(path.join(dir, 'no-key-dir'));
+    expect(() => missingVault.decrypt(enc.normal!, 'ctx:normal')).toThrow(/Master key not found/i);
+
+    // Corrupt master key error is NOT masked as generic decryption failure
+    const badKeyDir = path.join(dir, 'bad-key-dir');
+    fs.mkdirSync(badKeyDir, { recursive: true });
+    fs.writeFileSync(path.join(badKeyDir, '.master.key'), 'not-32-bytes', 'utf8');
+    const badVault = new FileSecretVault(badKeyDir);
+    expect(() => badVault.decrypt(enc.normal!, 'ctx:normal')).toThrow(/Invalid master key/i);
+
+    // EncryptedSecretMapStore.dispose forwards to vault.dispose
+    const disposeSpy = vi.spyOn(vault, 'dispose');
+    sStore.dispose();
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    disposeSpy.mockRestore();
+  });
+
+  it('enforces grants validation, deepest-child precedence, timestamp merge, and stat-keyed caching', () => {
+    const dir = mkTmp();
+    const pStore = new PolicyGrantStore(dir);
+
+    // Empty/whitespace target must be rejected (explicit '*' required)
+    expect(() => pStore.setGrant('/work', '', 'rw')).toThrow(/must not be empty/i);
+    expect(() => pStore.setGrant('/work', '   ', 'ro')).toThrow(/must not be empty/i);
+    expect(() => pStore.removeGrant('/work', '')).toThrow(/must not be empty/i);
+    expect(() => pStore.removeGrant('/work', '  ')).toThrow(/must not be empty/i);
+
+    // Deeper child project wildcard ('*': 'deny' / 'ro') overrides shallower ancestor explicit target rule
+    pStore.setGrant('*', 'prod-1', 'rw');
+    pStore.setGrant('/work', '*', 'ro');
+    pStore.setGrant('/work', 'prod-1', 'rw');
+    pStore.setGrant('/work/sandbox', '*', 'deny');
+    pStore.setGrant('/work/readonly-child', '*', 'ro');
+
+    expect(pStore.effectiveGrant('/work/sandbox/deep', 'prod-1')).toBe('none');
+    expect(pStore.effectiveGrant('/work/readonly-child/deep', 'prod-1')).toBe('ro');
+    expect(pStore.effectiveGrant('/work/other', 'prod-1')).toBe('rw');
+
+    // Explicit target on the same child level still beats child wildcard
+    pStore.setGrant('/work/sandbox', 'prod-1', 'ro');
+    expect(pStore.effectiveGrant('/work/sandbox/deep', 'prod-1')).toBe('ro');
+    expect(pStore.effectiveGrant('/work/sandbox/deep', 'dev-1')).toBe('none');
+
+    // Verify PolicyGrantStore caches parsed file keyed by (mtimeMs, size, ino) and invalidates on change
+    pStore.effectiveGrant('/work/sandbox/deep', 'prod-1');
+    const pCache1 = (pStore as unknown as { cache: { data: unknown } | null }).cache?.data;
+    expect(pCache1).toBeDefined();
+    for (let i = 0; i < 10; i += 1) {
+      expect(pStore.effectiveGrant('/work/sandbox/deep', 'prod-1')).toBe('ro');
+    }
+    expect((pStore as unknown as { cache: { data: unknown } | null }).cache?.data).toBe(pCache1);
+    // External atomic rewrite invalidates cache
+    writeJsonAtomic(pStore.filePath, {
+      globalDefault: 'ro',
+      projects: { '/work/sandbox': { '*': 'deny', 'prod-1': 'rw' } },
+    });
+    expect(pStore.effectiveGrant('/work/sandbox/deep', 'prod-1')).toBe('rw');
+    expect((pStore as unknown as { cache: { data: unknown } | null }).cache?.data).not.toBe(pCache1);
+
+    // ResourceGrantStore: reject empty/whitespace resourceId
+    const rStore = new ResourceGrantStore(path.join(dir, 'res.json'), { idField: 'connId' });
+    expect(() => rStore.grant('/proj', '', 'ro')).toThrow(/resourceId must not be empty/i);
+    expect(() => rStore.grant('/proj', '   ', 'rw')).toThrow(/resourceId must not be empty/i);
+
+    // mergeLists prefers newer grantedAt (downgrade rw -> ro), tie-breaking rw > ro when equal/missing
+    writeJsonAtomic(rStore.filePath, {
+      grants: {
+        '/proj/a': [
+          { connId: 'c-downgrade', mode: 'rw', grantedAt: '2026-01-01T00:00:00.000Z' },
+          { connId: 'c-tie', mode: 'ro', grantedAt: '2026-01-01T00:00:00.000Z' },
+          { connId: 'c-missing-ts', mode: 'ro', grantedAt: '' },
+        ],
+        '/proj/a/': [
+          { connId: 'c-downgrade', mode: 'ro', grantedAt: '2026-02-01T00:00:00.000Z' },
+          { connId: 'c-tie', mode: 'rw', grantedAt: '2026-01-01T00:00:00.000Z' },
+          { connId: 'c-missing-ts', mode: 'rw', grantedAt: '' },
+        ],
+      },
+    });
+    expect(rStore.check('/proj/a', 'c-downgrade')).toBe('ro');
+    expect(rStore.check('/proj/a', 'c-tie')).toBe('rw');
+    expect(rStore.check('/proj/a', 'c-missing-ts')).toBe('rw');
+
+    // Verify ResourceGrantStore caches parsed file across repeated checks and invalidates on write
+    const rCache1 = (rStore as unknown as { cache: { data: unknown } | null }).cache?.data;
+    expect(rCache1).toBeDefined();
+    for (let i = 0; i < 10; i += 1) {
+      expect(rStore.check('/proj/a/sub', 'c-downgrade')).toBe('ro');
+    }
+    expect((rStore as unknown as { cache: { data: unknown } | null }).cache?.data).toBe(rCache1);
+    rStore.grant('/proj/a', 'c-downgrade', 'rw');
+    expect(rStore.check('/proj/a/sub', 'c-downgrade')).toBe('rw');
+    expect((rStore as unknown as { cache: { data: unknown } | null }).cache?.data).not.toBe(rCache1);
+  });
+
+  it('guards AgyAppBridge connect/disconnect race, openAuxPane protocol, NaN maxContextItems, array sc, and noop remove', async () => {
+    // 1. connect/disconnect generation guard
+    let resolveConnect!: () => void;
+    let capturedApp: App | undefined;
+    const closeSpy = vi.spyOn(App.prototype, 'close').mockResolvedValue(undefined);
+    const connectSpy = vi.spyOn(App.prototype, 'connect').mockImplementation(function (this: App) {
+      capturedApp = this;
+      return new Promise<void>((r) => {
+        resolveConnect = r;
+      });
+    });
+    const hostCtxSpy = vi.spyOn(App.prototype, 'getHostContext').mockReturnValue({ theme: 'dark' } as never);
+    const hostCapsSpy = vi.spyOn(App.prototype, 'getHostCapabilities').mockReturnValue({
+      updateModelContext: true,
+    } as never);
+
+    try {
+      const toolResults: unknown[] = [];
+      const hostContexts: unknown[] = [];
+      const bridge = new AgyAppBridge<{ ready: boolean }>({
+        name: 'RaceApp',
+        version: '1.0.0',
+        isInitialState: (sc): sc is { ready: boolean } => sc.ready === true,
+        maxContextItems: Number.NaN,
+      });
+      bridge.setListeners({
+        onToolResult: (s) => toolResults.push(s),
+        onHostContext: (c) => hostContexts.push(c),
+      });
+
+      const connectPromise = bridge.connect();
+      // Disconnect while connect() is still in-flight
+      await bridge.disconnect();
+      // Stale notifications arriving on old app instance must be ignored
+      capturedApp?.ontoolresult?.({ structuredContent: { ready: true } } as never);
+      capturedApp?.onhostcontextchanged?.({ theme: 'light' } as never);
+
+      resolveConnect();
+      await connectPromise;
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(toolResults).toEqual([]);
+      expect(hostContexts).toEqual([]);
+      expect(await bridge.callTool('ping', {})).toMatchObject({ ok: false, code: 'NOT_CONNECTED' });
+    } finally {
+      connectSpy.mockRestore();
+      closeSpy.mockRestore();
+      hostCtxSpy.mockRestore();
+      hostCapsSpy.mockRestore();
+    }
+
+    // 2. openAuxPane protocol check, array structuredContent check, NaN maxContextItems, and noop removeContextItem
+    const isInitialSpy = vi.fn((sc: Record<string, unknown>): sc is { ready: boolean } => sc.ready === true);
+    const bridge2 = new AgyAppBridge<{ ready: boolean }>({
+      name: 'GuardApp',
+      version: '1.0.0',
+      isInitialState: isInitialSpy,
+      maxContextItems: Number.POSITIVE_INFINITY,
+    });
+    const requestSpy = vi.fn(async () => ({ isError: false }));
+    const updateCtxSpy = vi.fn(async () => {});
+    const fakeApp = {
+      getHostCapabilities: () => ({ updateModelContext: true, message: true, openLinks: true }),
+      getHostContext: () => ({ theme: 'dark' }),
+      request: requestSpy,
+      updateModelContext: updateCtxSpy,
+      close: async () => {},
+    };
+    (bridge2 as unknown as { app: unknown; connected: boolean }).app = fakeApp;
+    (bridge2 as unknown as { app: unknown; connected: boolean }).connected = true;
+
+    // browserView rejects javascript: and file: BEFORE calling host request
+    expect(await bridge2.openAuxPane({ tabType: 'browserView', uri: 'javascript:alert(1)' })).toBe(false);
+    expect(await bridge2.openAuxPane({ tabType: 'browserView', uri: 'file:///etc/passwd' })).toBe(false);
+    expect(requestSpy).not.toHaveBeenCalled();
+
+    expect(await bridge2.openAuxPane({ tabType: 'browserView', uri: 'https://example.com' })).toBe(true);
+    expect(await bridge2.openAuxPane({ tabType: 'fileView', uri: 'file:///workspace/a.ts' })).toBe(true);
+    expect(requestSpy).toHaveBeenCalledTimes(2);
+
+    // Non-finite maxContextItems defaults to 12 (does not lose items)
+    for (let i = 0; i < 14; i += 1) {
+      await bridge2.attachContext(`item-${i}`, `body-${i}`);
+    }
+    expect(bridge2.getContextItems()).toHaveLength(12);
+
+    // removeContextItem with missing id must NOT call updateModelContext
+    updateCtxSpy.mockClear();
+    await bridge2.removeContextItem('does-not-exist');
+    expect(updateCtxSpy).not.toHaveBeenCalled();
+    await bridge2.removeContextItem('item-13');
+    expect(updateCtxSpy).toHaveBeenCalledTimes(1);
+
+    // Array structuredContent in ontoolresult is ignored cleanly
+    const connectSpy2 = vi.spyOn(App.prototype, 'connect').mockImplementation(function (this: App) {
+      this.ontoolresult?.({ structuredContent: [1, 2, 3] } as never);
+      return Promise.resolve();
+    });
+    const closeSpy2 = vi.spyOn(App.prototype, 'close').mockResolvedValue(undefined);
+    const hostCtxSpy2 = vi.spyOn(App.prototype, 'getHostContext').mockReturnValue(undefined);
+    const hostCapsSpy2 = vi.spyOn(App.prototype, 'getHostCapabilities').mockReturnValue(undefined);
+    try {
+      const b3 = new AgyAppBridge<{ ready: boolean }>({
+        name: 'ArrApp',
+        version: '1.0.0',
+        isInitialState: isInitialSpy,
+      });
+      await b3.connect();
+      expect(isInitialSpy).not.toHaveBeenCalled();
+      await b3.disconnect();
+    } finally {
+      connectSpy2.mockRestore();
+      closeSpy2.mockRestore();
+      hostCtxSpy2.mockRestore();
+      hostCapsSpy2.mockRestore();
+    }
+  });
+
+  it('hardens runPluginCli symlink swap, target safety guards, tilde expansion, and corrupt status', () => {
+    const dir = mkTmp();
+    const pkgRoot = path.join(dir, 'pkg');
+    const targetDir = path.join(dir, 'plugins', 'demo-plugin');
+    fs.mkdirSync(path.join(pkgRoot, 'dist', 'mcp'), { recursive: true });
+    writeJsonAtomic(path.join(pkgRoot, 'package.json'), { name: 'demo-plugin', version: '1.2.3' });
+    fs.writeFileSync(path.join(pkgRoot, 'dist', 'mcp', 'server.js'), '// server', 'utf8');
+
+    const cfg = {
+      pluginName: 'demo-plugin',
+      displayName: 'Demo Plugin',
+      tagline: 'Test plugin',
+      pkgRoot,
+      bundleEntries: ['dist', 'package.json'],
+      appHtmlRel: null,
+    };
+
+    // Switch from --link symlink install to copy install must succeed without deleting pkgRoot
+    runPluginCli(cfg, ['install', '--link', '--target', targetDir]);
+    expect(fs.lstatSync(targetDir).isSymbolicLink()).toBe(true);
+    runPluginCli(cfg, ['install', '--no-deps', '--target', targetDir]);
+    expect(fs.lstatSync(targetDir).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(targetDir).isDirectory()).toBe(true);
+    expect(fs.existsSync(path.join(pkgRoot, 'package.json'))).toBe(true);
+
+    // cmdStatus reports corrupt package.json instead of 'not installed'
+    fs.writeFileSync(path.join(targetDir, 'package.json'), '{not valid json', 'utf8');
+    const logs: string[] = [];
+    const logSpy = vi.spyOn(console, 'log').mockImplementation((...a) => {
+      logs.push(a.join(' '));
+    });
+    try {
+      runPluginCli(cfg, ['status', '--target', targetDir]);
+      expect(logs.join('\n')).toContain('installed (corrupt package.json)');
+
+      // Leading '~' is expanded in resolveTargetArg
+      logs.length = 0;
+      runPluginCli(cfg, ['status', '--target', '~/agy-nonexistent-test-dir-xyz']);
+      expect(logs.join('\n')).toContain(path.join(os.homedir(), 'agy-nonexistent-test-dir-xyz'));
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    // Target safety guards: reject $HOME, ancestor of $HOME, shared plugins dir, and pkgRoot on uninstall
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {
+      throw new Error('CLI_EXIT');
+    }) as never);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(() => runPluginCli(cfg, ['uninstall', '--target', pkgRoot])).toThrow('CLI_EXIT');
+      expect(fs.existsSync(pkgRoot)).toBe(true);
+
+      expect(() => runPluginCli(cfg, ['uninstall', '--target', os.homedir()])).toThrow('CLI_EXIT');
+      expect(() => runPluginCli(cfg, ['uninstall', '--target', path.dirname(os.homedir())])).toThrow('CLI_EXIT');
+      expect(() => runPluginCli(cfg, ['uninstall', '--target', resolveDefaultPluginsDir()])).toThrow('CLI_EXIT');
+      expect(() => runPluginCli(cfg, ['install', '--no-deps', '--target', resolveDefaultPluginsDir()])).toThrow(
+        'CLI_EXIT',
+      );
+
+      // assertSafeTargetDir runs BEFORE mkdirSync(parentDir): nested path inside pkgRoot creates no dir
+      const nestedInsidePkg = path.join(pkgRoot, 'never-create-me', 'child');
+      expect(() => runPluginCli(cfg, ['install', '--no-deps', '--target', nestedInsidePkg])).toThrow('CLI_EXIT');
+      expect(fs.existsSync(path.join(pkgRoot, 'never-create-me'))).toBe(false);
+    } finally {
+      exitSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+
+  it('hardens mcp helpers: createAppErr, createModelJsonResult truncation, roots resolver, tilde/UNC normalization, HTML placeholder', async () => {
+    // createAppErr protects ok, code, error from being overwritten by extra
+    const errRes = createAppErr('REAL_CODE', 'real error', {
+      ok: true,
+      code: 'FAKE',
+      error: 'fake',
+      hint: 'keep-me',
+    });
+    expect(errRes.structuredContent).toEqual({
+      ok: false,
+      code: 'REAL_CODE',
+      error: 'real error',
+      hint: 'keep-me',
+    });
+
+    // createModelJsonResult omits structuredContent on truncation unless explicitly enabled
+    const bigPayload = { msg: 'x'.repeat(200) };
+    const truncDefault = createModelJsonResult(bigPayload, { maxBytes: 40 });
+    expect(truncDefault.content[0]!.text).toContain('truncated');
+    expect(truncDefault.structuredContent).toBeUndefined();
+
+    const truncForced = createModelJsonResult(bigPayload, { maxBytes: 40, includeStructuredContent: true });
+    expect(truncForced.structuredContent).toEqual(bigPayload);
+
+    const smallDefault = createModelJsonResult({ ok: true }, { maxBytes: 1024 });
+    expect(smallDefault.structuredContent).toEqual({ ok: true });
+
+    // createRootsResolver skips caching pre-handshake (undefined capabilities) and backs off on failure
+    let ready = false;
+    let listCalls = 0;
+    const sampleUri = pathToFileURL(path.resolve('/tmp/handshake-proj')).href;
+    const resolver = createRootsResolver(
+      {
+        getClientCapabilities: () => (ready ? { roots: {} } : undefined),
+        listRoots: async () => {
+          listCalls += 1;
+          return { roots: [{ uri: sampleUri }] };
+        },
+      },
+      { ttlMs: 5000 },
+    );
+    expect(await resolver.getRoots()).toEqual([]);
+    expect(listCalls).toBe(0);
+    ready = true;
+    const afterHandshake = await resolver.getRoots();
+    expect(afterHandshake).toEqual([normalizeProjectKey('/tmp/handshake-proj')]);
+    expect(listCalls).toBe(1);
+
+    let failCalls = 0;
+    const failingResolver = createRootsResolver(
+      {
+        getClientCapabilities: () => ({ roots: {} }),
+        listRoots: async () => {
+          failCalls += 1;
+          throw new Error('rpc down');
+        },
+      },
+      { ttlMs: 5000 },
+    );
+    expect(await failingResolver.getRoots()).toEqual([]);
+    expect(await failingResolver.getRoots()).toEqual([]);
+    expect(failCalls).toBe(1); // backed off instead of hammering
+
+    // normalizeProjectKey expands leading '~' and strips Windows extended-length prefixes
+    expect(normalizeProjectKey('~')).toBe(normalizeProjectKey(os.homedir()));
+    expect(normalizeProjectKey('~/sub-proj')).toBe(normalizeProjectKey(path.join(os.homedir(), 'sub-proj')));
+    expect(normalizeProjectKey('\\\\?\\C:\\Users\\Alice\\Proj\\', { platform: 'win32' })).toBe('c:/users/alice/proj');
+    expect(normalizeProjectKey('\\\\?\\UNC\\Server\\Share\\App\\', { platform: 'win32' })).toBe('//server/share/app');
+    expect(normalizeProjectKey('\\\\?\\C:\\Users\\Alice\\Proj\\')).toBe('c:/users/alice/proj');
+    expect(normalizeProjectKey('\\\\?\\UNC\\Server\\Share\\App\\')).toBe('//server/share/app');
+
+    // createAppHtmlReader ignores unexpanded ${...} env placeholder
+    const dir = mkTmp();
+    const htmlPath = path.join(dir, 'app.html');
+    fs.writeFileSync(htmlPath, '<html>real-app</html>', 'utf8');
+    const envName = 'AGY_TEST_HTML_PLACEHOLDER_XYZ';
+    try {
+      process.env[envName] = '${PLUGIN_APP_HTML}';
+      const reader = createAppHtmlReader(htmlPath, envName, 'Placeholder App');
+      expect(reader()).toBe('<html>real-app</html>');
+    } finally {
+      delete process.env[envName];
+    }
+  });
+
+  it('hardens redactText, RotatingAuditLog surrogate boundary, and JsonStateStore/ProjectConfigStore read/default efficiency', () => {
+    // redactText: curl -uuser:pass, sshpass -v -p pass, sorted extraSecrets
+    const cmdLine = [
+      'curl -uadmin:InlineSec1 https://example.com',
+      "curl -u'bob:InlineSec2' https://example.com",
+      'curl -u"carol:InlineSec3" https://example.com',
+      'sshpass -v -p SshSec1 ssh -p 2222 ops@host',
+      'sshpass -v -P "Password:" -p \'Ssh Sec 2\' ssh ops@host',
+      'sshpass -vp SshSec3 ssh ops@host',
+      'token=password123',
+    ].join('\n');
+    const clean = redactText(cmdLine, ['pass', 'password123']);
+    for (const leaked of ['InlineSec1', 'InlineSec2', 'InlineSec3', 'SshSec1', 'Ssh Sec 2', 'SshSec3', 'word123']) {
+      expect(clean).not.toContain(leaked);
+    }
+    expect(clean).toContain('ssh -p 2222'); // ssh port preserved!
+
+    // ReDoS resilience on adversarial inputs (must finish in linear time)
+    const adversarial = [
+      '-----BEGIN RSA PRIVATE KEY-----\n'.repeat(3000),
+      'curl '.repeat(4000) + '-u useronly',
+      'mysql '.repeat(4000) + '-u root',
+      'redis-cli '.repeat(4000) + '-h 127.0.0.1',
+      'sshpass ' + '-v '.repeat(4000) + 'ssh host',
+    ].join('\n');
+    const start = Date.now();
+    redactText(adversarial);
+    expect(Date.now() - start).toBeLessThan(500);
+
+    // RotatingAuditLog: maxFieldLength === 1 with leading emoji produces no lone high surrogate
+    const dir = mkTmp();
+    const audit = new RotatingAuditLog<{ command: string }>(path.join(dir, 'surrogate.jsonl'), {
+      maxFieldLength: 1,
+    });
+    const saved = audit.append({ command: '🚀abc' });
+    expect(saved.command).toBe('…');
+    expect(saved.command.charCodeAt(0)).not.toBeGreaterThanOrEqual(0xd800);
+
+    // JsonStateStore.get() calls defaults() at most once (and 0 times when sanitize reads valid file)
+    let defaultCalls = 0;
+    const stateStore = new JsonStateStore<{ n: number }>(path.join(dir, 'state.json'), {
+      defaults: () => {
+        defaultCalls += 1;
+        return { n: 1 };
+      },
+    });
+    expect(stateStore.get()).toEqual({ n: 1 });
+    expect(defaultCalls).toBe(1);
+    stateStore.set({ n: 2 });
+    defaultCalls = 0;
+    expect(stateStore.get()).toEqual({ n: 2 });
+    expect(defaultCalls).toBe(1);
+
+    let sanitizedDefaultCalls = 0;
+    const sanitizedStore = new JsonStateStore<{ n: number }>(path.join(dir, 'state.json'), {
+      defaults: () => {
+        sanitizedDefaultCalls += 1;
+        return { n: 1 };
+      },
+      sanitize: (raw) => ({ n: typeof raw.n === 'number' ? raw.n : 1 }),
+    });
+    expect(sanitizedStore.get()).toEqual({ n: 2 });
+    expect(sanitizedDefaultCalls).toBe(0);
+
+    // ProjectConfigStore.patch() loads file only once per patch
+    const projStore = new ProjectConfigStore<{ a: number; b: number }>(dir, {
+      fileName: 'proj-cfg.json',
+      defaults: () => ({ a: 1, b: 2 }),
+    });
+    projStore.set('/my/proj', { a: 10, b: 20 });
+    const loadSpy = vi.spyOn(projStore as unknown as { load: () => unknown }, 'load');
+    try {
+      const patched = projStore.patch('/my/proj', { b: 99 });
+      expect(patched).toEqual({ a: 10, b: 99 });
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      loadSpy.mockRestore();
+    }
   });
 });

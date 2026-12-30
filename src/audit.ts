@@ -40,7 +40,7 @@ export class RotatingAuditLog<T extends Record<string, unknown>> {
           let cut = this.maxFieldLength;
           const lastCode = cleaned.charCodeAt(cut - 1);
           // Avoid splitting a UTF-16 surrogate pair (e.g. emoji) into a lone high surrogate
-          if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) {
+          if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 0) {
             cut -= 1;
           }
           cleaned = cleaned.slice(0, cut) + '…';

@@ -1,3 +1,4 @@
+/// <reference lib="dom" />
 /**
  * Browser-safe SEP-1865 MCP App Bridge for Google Antigravity (AGY) consoles.
  *
@@ -74,6 +75,7 @@ export class AgyAppBridge<TState> {
   private app: App | null = null;
   private connected = false;
   private connecting: Promise<void> | null = null;
+  private connectGen = 0;
   private listeners: BridgeListeners<TState> = {};
   private lastInitialState: TState | null = null;
   private lastHostContext: McpUiHostContext | null = null;
@@ -115,17 +117,25 @@ export class AgyAppBridge<TState> {
       return this.capabilitiesSummary();
     }
     if (!this.connecting) {
-      this.connecting = (async () => {
+      const gen = ++this.connectGen;
+      const promise = (async () => {
         const app = new App({ name: this.opts.name, version: this.opts.version }, {});
         // Register handlers BEFORE connect() so no initial notification is missed.
         app.ontoolresult = (result) => {
+          if (this.connectGen !== gen) return;
           const sc = (result as { structuredContent?: unknown })?.structuredContent;
-          if (sc && typeof sc === 'object' && this.opts.isInitialState(sc as Record<string, unknown>)) {
+          if (
+            sc &&
+            typeof sc === 'object' &&
+            !Array.isArray(sc) &&
+            this.opts.isInitialState(sc as Record<string, unknown>)
+          ) {
             this.lastInitialState = sc as TState;
             this.listeners.onToolResult?.(this.lastInitialState);
           }
         };
         app.onhostcontextchanged = (ctx) => {
+          if (this.connectGen !== gen) return;
           this.applyHostContext(ctx);
         };
         try {
@@ -137,19 +147,32 @@ export class AgyAppBridge<TState> {
           } catch {
             // ignore close error
           }
-          this.connecting = null;
           throw err;
+        }
+        if (this.connectGen !== gen) {
+          try {
+            await app.close();
+          } catch {
+            // ignore close error
+          }
+          return;
         }
         this.app = app;
         this.connected = true;
         this.applyHostContext(app.getHostContext());
-      })();
+      })().finally(() => {
+        if (this.connecting === promise) {
+          this.connecting = null;
+        }
+      });
+      this.connecting = promise;
     }
     await this.connecting;
     return this.capabilitiesSummary();
   }
 
   async disconnect(): Promise<void> {
+    this.connectGen += 1;
     const app = this.app;
     this.app = null;
     this.connected = false;
@@ -269,7 +292,9 @@ export class AgyAppBridge<TState> {
           this.contextItems = [item];
         } else {
           const filtered = this.contextItems.filter((x) => x.id !== id);
-          const maxItems = Math.max(1, Math.floor(this.opts.maxContextItems ?? 12));
+          const rawMax = this.opts.maxContextItems;
+          const maxItems =
+            typeof rawMax === 'number' && Number.isFinite(rawMax) ? Math.max(1, Math.floor(rawMax)) : 12;
           this.contextItems = [...filtered, item].slice(-maxItems);
         }
         try {
@@ -293,8 +318,10 @@ export class AgyAppBridge<TState> {
 
   async removeContextItem(id: string): Promise<void> {
     return this.enqueueContextOp(async () => {
+      const next = this.contextItems.filter((x) => x.id !== id);
+      if (next.length === this.contextItems.length) return;
       const prev = [...this.contextItems];
-      this.contextItems = this.contextItems.filter((x) => x.id !== id);
+      this.contextItems = next;
       try {
         await this.syncContextItems();
         this.listeners.onContextItemsChange?.([...this.contextItems]);
@@ -358,6 +385,9 @@ export class AgyAppBridge<TState> {
    * Gracefully falls back to `openExternalUrl` for `browserView` when unsupported.
    */
   async openAuxPane(params: { tabType: 'fileView' | 'browserView'; uri: string }): Promise<boolean> {
+    if (params.tabType === 'browserView' && !/^https?:\/\//i.test(params.uri)) {
+      return false;
+    }
     if (!this.app) return false;
     try {
       const appAny = this.app as unknown as {

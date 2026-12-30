@@ -2,6 +2,17 @@
 
 All notable changes to `agy-plugin-kit` will be documented in this file.
 
+## [1.2.4] - 2026-12-30
+
+### Security & Bug Fixes
+- **`io`**: Hardened `withFileLock` against dangling-symlink CPU hangs (`lstatSync` rejection), fixed broken mutual exclusion when `staleMs <= 0`, eliminated stale-lock reaping TOCTOU via serialized `.reap` locks with token/inode verification, guarded `appendJsonl` rotation with a `.rot.lock` to prevent multi-process `.1` clobbering, rejected non-JSON-serializable values in `appendJsonl`, stopped `ensureDir` from tightening permissions on pre-existing shared directories, fixed $O(N^2)$ carry growth & dead code in `readJsonlTail`, and replaced CPU busy-wait loops with `Atomics.wait`.
+- **`vault`**: Used null-prototype output maps in `encryptFieldMap`, `decryptFieldMap`, and `EncryptedSecretMapStore.get()` to prevent `'__proto__'` field loss/prototype mutation; moved master-key loading before `try` in `FileSecretVault.decrypt()` so key errors are not masked; unified sync/async export helpers with guaranteed `finally` key zeroization; added `dispose()` support on `SecretVault` / `EncryptedSecretMapStore`.
+- **`grants`**: Rejected empty/whitespace targets in `PolicyGrantStore.setGrant`/`removeGrant` and empty `resourceId` in `ResourceGrantStore.grant`; fixed `PolicyGrantStore.effectiveGrant` precedence so deeper child project rules (including `'*': 'deny'`) override shallower ancestor explicit rules; preferred newer `grantedAt` in `ResourceGrantStore.mergeLists`; added `(mtimeMs, size, ino)` caching and pre-normalized ancestor matching to eliminate repeated `readFileSync` / `realpathSync.native` calls.
+- **`bridge`**: Added generation fencing (`connectGen`) so `disconnect()` during an in-flight `connect()` closes stale `App` instances instead of leaking/resurrecting them; enforced `https?://` on `browserView` in `openAuxPane`; guarded `maxContextItems` and `Array` `structuredContent`; avoided no-op `updateModelContext` RPCs in `removeContextItem`.
+- **`cli`**: Fixed `--link` -> copy `install` swap by preserving symlink target paths in `assertSafeTargetDir`; blocked `$HOME` ancestors, shared plugins parent directory, and `pkgRoot` in `uninstall`; validated target before `mkdirSync`; expanded `~` in `--target`; made post-swap backup cleanup non-fatal; distinguished corrupt `package.json` in `status`.
+- **`mcp`, `redact`, `audit`, `state`**: Fixed `createAppErr` field override, omitted truncated `structuredContent` by default in `createModelJsonResult`, prevented pre-handshake empty caching & added timeout backoff in `createRootsResolver`, added `~` expansion and Windows `\\?\` stripping in `normalizeProjectKey`, filtered unexpanded placeholders in `createAppHtmlReader`, fixed `curl -uuser:pass` / `sshpass` flag redaction, descending-length `extraSecrets`, and $O(N^2)$ ReDoS patterns in `redactText`, fixed `maxFieldLength: 1` surrogate splitting in `RotatingAuditLog`, and eliminated redundant reads/defaults in `state.ts`.
+- **Tooling**: Isolated DOM types to `src/bridge.ts` (`tsconfig.json` `lib: ["ES2022"]`) and included `npm run release:check` in `prepublishOnly`.
+
 ## [1.2.3] - 2026-12-29
 
 ### Changed

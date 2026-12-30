@@ -8,12 +8,12 @@
  * - `ResourceGrantStore`: explicit per-resource allowlist model (`grants[projectKey]`
  *   arrays of `{ [idField], mode: 'ro' | 'rw', grantedAt }`) with global `'*'` fallback.
  */
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { FILE_MODE, readJson, writeJsonAtomic } from './io.js';
 import {
   GLOBAL_PROJECT_KEY,
   isSameOrSubpath,
-  matchDeepestAncestorKey,
   normalizeProjectKey,
 } from './mcp.js';
 
@@ -55,6 +55,30 @@ function ruleToLevel(rule: GrantRuleValue): GrantLevel {
 }
 
 /**
+ * Match the deepest ancestor among already-normalized project keys without re-running `normalizeProjectKey`.
+ */
+function matchDeepestNormalizedKey(normalizedKeys: Iterable<string>, normTarget: string): string | undefined {
+  if (!normTarget || normTarget === GLOBAL_PROJECT_KEY) return undefined;
+  let bestKey: string | undefined;
+  let bestLen = -1;
+  for (const normKey of normalizedKeys) {
+    if (!normKey || normKey === GLOBAL_PROJECT_KEY) continue;
+    if (isSameOrSubpath(normTarget, normKey) && normKey.length > bestLen) {
+      bestKey = normKey;
+      bestLen = normKey.length;
+    }
+  }
+  return bestKey;
+}
+
+interface FileStatCache<T> {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+  data: T;
+}
+
+/**
  * Normalize a project key for policy grants, collapsing empty/whitespace strings to `'*'`.
  */
 export function normalizePolicyProjectKey(raw: string): string {
@@ -66,17 +90,17 @@ export function normalizePolicyProjectKey(raw: string): string {
  * Hybrid Project & Global Authorization Store (`grants.json`).
  *
  * Resolution priority (most specific wins):
- * 1. Deepest matching project/ancestor path -> explicit target rule
- * 2. Deepest matching project/ancestor path -> `'*'` (all targets in project)
- * 3. Global `'*'` project overrides -> explicit target rule, then `'*'`
- * 4. Restricted environment fallback (e.g. `environment: 'prod'` -> `'none'`)
- * 5. `globalDefault` (defaults to `'ro'` for fresh installs; preserves saved preferences)
+ * 1. Matching project/ancestor paths walked deepest-to-shallowest: at each path level, explicit target rule first, then `'*'`
+ * 2. Global `'*'` project overrides -> explicit target rule, then `'*'`
+ * 3. Restricted environment fallback (e.g. `environment: 'prod'` -> `'none'`)
+ * 4. `globalDefault` (defaults to `'ro'` for fresh installs; preserves saved preferences)
  */
 export class PolicyGrantStore {
   readonly filePath: string;
   private readonly defaultGlobalLevel: GrantLevel;
   private readonly restrictedEnvs: ReadonlySet<string>;
   private readonly fileMode: number;
+  private cache: FileStatCache<PolicyGrantsConfig> | null = null;
 
   constructor(dirOrFile: string, options?: PolicyGrantStoreOptions) {
     this.filePath = resolveGrantsFilePath(dirOrFile, options?.fileName ?? 'grants.json');
@@ -91,7 +115,39 @@ export class PolicyGrantStore {
     return this.restrictedEnvs.has(env.trim().toLowerCase());
   }
 
-  getConfig(): PolicyGrantsConfig {
+  private cloneConfig(cfg: PolicyGrantsConfig): PolicyGrantsConfig {
+    const projects = Object.create(null) as Record<string, Record<string, GrantRuleValue>>;
+    for (const [k, rules] of Object.entries(cfg.projects)) {
+      const copy = Object.create(null) as Record<string, GrantRuleValue>;
+      for (const [t, level] of Object.entries(rules)) {
+        copy[t] = level;
+      }
+      projects[k] = copy;
+    }
+    return { globalDefault: cfg.globalDefault, projects };
+  }
+
+  private loadCached(): PolicyGrantsConfig {
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.statSync(this.filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        this.cache = null;
+        return { globalDefault: this.defaultGlobalLevel, projects: Object.create(null) };
+      }
+    }
+
+    if (
+      stat &&
+      this.cache &&
+      this.cache.mtimeMs === stat.mtimeMs &&
+      this.cache.size === stat.size &&
+      this.cache.ino === stat.ino
+    ) {
+      return this.cache.data;
+    }
+
     const fallback: PolicyGrantsConfig = { globalDefault: this.defaultGlobalLevel, projects: Object.create(null) };
     const raw = readJson<unknown>(this.filePath, fallback);
     const obj = isPlainObject(raw) ? raw : {};
@@ -119,15 +175,26 @@ export class PolicyGrantStore {
         }
       }
     }
-    return { globalDefault, projects };
+    const parsed: PolicyGrantsConfig = { globalDefault, projects };
+    if (stat) {
+      this.cache = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, data: parsed };
+    } else {
+      this.cache = null;
+    }
+    return parsed;
+  }
+
+  getConfig(): PolicyGrantsConfig {
+    return this.cloneConfig(this.loadCached());
   }
 
   private save(cfg: PolicyGrantsConfig): void {
     writeJsonAtomic(this.filePath, cfg, this.fileMode);
+    this.cache = null;
   }
 
   listProjects(): string[] {
-    return Object.keys(this.getConfig().projects).sort();
+    return Object.keys(this.loadCached().projects).sort();
   }
 
   setGlobalDefault(level: GrantLevel): PolicyGrantsConfig {
@@ -138,9 +205,12 @@ export class PolicyGrantStore {
   }
 
   setGrant(projectKey: string, targetOrWildcard: string, level: GrantRuleValue): PolicyGrantsConfig {
+    const target = targetOrWildcard.trim();
+    if (!target) {
+      throw new Error('targetOrWildcard must not be empty (use "*" explicitly for wildcard rules)');
+    }
     const cfg = this.getConfig();
     const normProject = normalizePolicyProjectKey(projectKey);
-    const target = targetOrWildcard.trim() || '*';
     if (!Object.hasOwn(cfg.projects, normProject)) {
       cfg.projects[normProject] = Object.create(null) as Record<string, GrantRuleValue>;
     }
@@ -150,9 +220,12 @@ export class PolicyGrantStore {
   }
 
   removeGrant(projectKey: string, targetOrWildcard: string): PolicyGrantsConfig {
+    const target = targetOrWildcard.trim();
+    if (!target) {
+      throw new Error('targetOrWildcard must not be empty (use "*" explicitly for wildcard rules)');
+    }
     const cfg = this.getConfig();
     const normProject = normalizePolicyProjectKey(projectKey);
-    const target = targetOrWildcard.trim() || '*';
     if (Object.hasOwn(cfg.projects, normProject)) {
       delete cfg.projects[normProject]![target];
       if (Object.keys(cfg.projects[normProject]!).length === 0) {
@@ -164,49 +237,42 @@ export class PolicyGrantStore {
   }
 
   effectiveGrant(projectKey: string, rawTarget: string, options?: { environment?: string }): GrantLevel {
-    const cfg = this.getConfig();
+    const cfg = this.loadCached();
     const normProject = normalizePolicyProjectKey(projectKey);
     const target = rawTarget.trim();
 
     if (normProject !== GLOBAL_PROJECT_KEY) {
-      // 1. Deepest matching project or ancestor path with an explicit per-target rule
-      if (target !== '') {
-        const perTargetProjectKeys = Object.keys(cfg.projects).filter((k) => {
-          if (k === GLOBAL_PROJECT_KEY) return false;
-          const rules = cfg.projects[k];
-          return rules !== undefined && Object.hasOwn(rules, target);
-        });
-        const bestTargetProject = matchDeepestAncestorKey(perTargetProjectKeys, normProject);
-        if (bestTargetProject !== undefined) {
-          return ruleToLevel(cfg.projects[bestTargetProject]![target]!);
-        }
-      }
+      // 1. Walk matching project/ancestor paths deepest-to-shallowest:
+      //    at each path level, check explicit target rule first, then wildcard '*'
+      const matchingProjects = Object.keys(cfg.projects)
+        .filter((k) => k !== GLOBAL_PROJECT_KEY && isSameOrSubpath(normProject, k))
+        .sort((a, b) => b.length - a.length);
 
-      // 2. Deepest matching project or ancestor path with a wildcard '*' rule
-      const wildcardProjectKeys = Object.keys(cfg.projects).filter((k) => {
-        if (k === GLOBAL_PROJECT_KEY) return false;
-        const rules = cfg.projects[k];
-        return rules !== undefined && Object.hasOwn(rules, '*');
-      });
-      const bestWildcardProject = matchDeepestAncestorKey(wildcardProjectKeys, normProject);
-      if (bestWildcardProject !== undefined) {
-        return ruleToLevel(cfg.projects[bestWildcardProject]!['*']!);
+      for (const mk of matchingProjects) {
+        const rules = cfg.projects[mk];
+        if (!rules) continue;
+        if (target !== '' && Object.hasOwn(rules, target)) {
+          return ruleToLevel(rules[target]!);
+        }
+        if (Object.hasOwn(rules, '*')) {
+          return ruleToLevel(rules['*']!);
+        }
       }
     }
 
-    // 3. Global '*' explicit overrides
+    // 2. Global '*' explicit overrides
     const globalRules = Object.hasOwn(cfg.projects, GLOBAL_PROJECT_KEY) ? cfg.projects[GLOBAL_PROJECT_KEY] : undefined;
     if (globalRules) {
       if (target !== '' && Object.hasOwn(globalRules, target)) return ruleToLevel(globalRules[target]!);
       if (Object.hasOwn(globalRules, '*')) return ruleToLevel(globalRules['*']!);
     }
 
-    // 4. Restricted environment protection (e.g. ungranted 'prod' defaults to 'none')
+    // 3. Restricted environment protection (e.g. ungranted 'prod' defaults to 'none')
     if (this.isRestrictedEnvironment(options?.environment)) {
       return 'none';
     }
 
-    // 5. Global default fallback
+    // 4. Global default fallback
     return cfg.globalDefault;
   }
 }
@@ -244,6 +310,7 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
   readonly filePath: string;
   private readonly idField: TIdField;
   private readonly fileMode: number;
+  private cache: FileStatCache<RawResourceGrantsFile<TIdField>> | null = null;
 
   constructor(dirOrFile: string, options?: ResourceGrantStoreOptions<TIdField>) {
     this.filePath = resolveGrantsFilePath(dirOrFile, options?.fileName ?? 'grants.json');
@@ -260,7 +327,7 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
       if (!isPlainObject(g)) continue;
       const id = g[this.idField];
       const modeVal = g.mode;
-      if (typeof id !== 'string' || id === '') continue;
+      if (typeof id !== 'string' || id.trim() === '') continue;
       if (modeVal !== 'ro' && modeVal !== 'rw') continue;
       const grantedAt = typeof g.grantedAt === 'string' ? g.grantedAt : '';
       const entry = {
@@ -273,37 +340,91 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
         map.set(id, entry);
         continue;
       }
-      const mode: AccessMode = prev.mode === 'rw' || entry.mode === 'rw' ? 'rw' : 'ro';
-      map.set(id, {
-        ...prev,
-        mode,
-        grantedAt: prev.grantedAt > entry.grantedAt ? prev.grantedAt : entry.grantedAt,
-      });
+      const prevTime = prev.grantedAt ? Date.parse(prev.grantedAt) : Number.NaN;
+      const nextTime = entry.grantedAt ? Date.parse(entry.grantedAt) : Number.NaN;
+      const prevValid = Number.isFinite(prevTime);
+      const nextValid = Number.isFinite(nextTime);
+
+      if (prevValid && nextValid && prevTime !== nextTime) {
+        if (nextTime > prevTime) {
+          map.set(id, entry);
+        }
+      } else if (nextValid && !prevValid) {
+        map.set(id, entry);
+      } else if (prevValid && !nextValid) {
+        // keep prev
+      } else if (prev.grantedAt !== entry.grantedAt) {
+        if (entry.grantedAt > prev.grantedAt) {
+          map.set(id, entry);
+        }
+      } else {
+        // Timestamps are equal or both missing -> tie-break 'rw' > 'ro'
+        const mode: AccessMode = prev.mode === 'rw' || entry.mode === 'rw' ? 'rw' : 'ro';
+        map.set(id, { ...prev, mode });
+      }
     }
     return [...map.values()];
   }
 
-  private load(): RawResourceGrantsFile<TIdField> {
-    const raw = readJson<unknown>(this.filePath, { grants: {} });
+  private cloneData(data: RawResourceGrantsFile<TIdField>): RawResourceGrantsFile<TIdField> {
     const grants = Object.create(null) as Record<string, ResourceGrantEntry<TIdField>[]>;
-    if (!isPlainObject(raw) || !isPlainObject(raw.grants)) {
-      return { grants };
-    }
-    for (const [k, list] of Object.entries(raw.grants)) {
-      if (!Array.isArray(list)) continue;
-      const key = k === GLOBAL_PROJECT_KEY ? GLOBAL_PROJECT_KEY : normalizeProjectKey(k);
-      if (!key) continue;
-      const prev = Object.hasOwn(grants, key) ? grants[key]! : [];
-      const merged = this.mergeLists(prev, list as ResourceGrantEntry<TIdField>[]);
-      if (merged.length > 0) {
-        grants[key] = merged;
-      }
+    for (const [k, list] of Object.entries(data.grants)) {
+      grants[k] = list.map((g) => ({ ...g }));
     }
     return { grants };
   }
 
+  private loadCached(): RawResourceGrantsFile<TIdField> {
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.statSync(this.filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        this.cache = null;
+        return { grants: Object.create(null) as Record<string, ResourceGrantEntry<TIdField>[]> };
+      }
+    }
+
+    if (
+      stat &&
+      this.cache &&
+      this.cache.mtimeMs === stat.mtimeMs &&
+      this.cache.size === stat.size &&
+      this.cache.ino === stat.ino
+    ) {
+      return this.cache.data;
+    }
+
+    const raw = readJson<unknown>(this.filePath, { grants: {} });
+    const grants = Object.create(null) as Record<string, ResourceGrantEntry<TIdField>[]>;
+    if (isPlainObject(raw) && isPlainObject(raw.grants)) {
+      for (const [k, list] of Object.entries(raw.grants)) {
+        if (!Array.isArray(list)) continue;
+        const key = k === GLOBAL_PROJECT_KEY ? GLOBAL_PROJECT_KEY : normalizeProjectKey(k);
+        if (!key) continue;
+        const prev = Object.hasOwn(grants, key) ? grants[key]! : [];
+        const merged = this.mergeLists(prev, list as ResourceGrantEntry<TIdField>[]);
+        if (merged.length > 0) {
+          grants[key] = merged;
+        }
+      }
+    }
+    const parsed: RawResourceGrantsFile<TIdField> = { grants };
+    if (stat) {
+      this.cache = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, data: parsed };
+    } else {
+      this.cache = null;
+    }
+    return parsed;
+  }
+
+  private load(): RawResourceGrantsFile<TIdField> {
+    return this.cloneData(this.loadCached());
+  }
+
   private save(data: RawResourceGrantsFile<TIdField>): void {
     writeJsonAtomic(this.filePath, data, this.fileMode);
+    this.cache = null;
   }
 
   private makeView(id: string, mode: AccessMode, scope?: 'project' | 'global'): ResourceGrantView<TIdField> {
@@ -316,14 +437,14 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
 
   /** List all project keys that have explicit grant entries. */
   listProjects(): string[] {
-    return Object.keys(this.load().grants).sort();
+    return Object.keys(this.loadCached().grants).sort();
   }
 
   /** Direct explicit grants configured on `projectKey` (excluding ancestor/global inheritance). */
   directGrantsFor(projectKey: string): Array<Record<TIdField, string> & { mode: AccessMode }> {
     const key = normalizeProjectKey(projectKey);
     if (!key) return [];
-    const data = this.load().grants;
+    const data = this.loadCached().grants;
     const list = Object.hasOwn(data, key) ? data[key]! : [];
     return list.map(
       (g) => ({ [this.idField]: g[this.idField], mode: g.mode }) as Record<TIdField, string> & { mode: AccessMode },
@@ -332,7 +453,7 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
 
   /** Effective grants for `projectKey` (global `'*'` + ancestor paths shallow-to-deep + exact project). */
   grantsFor(projectKey: string): Array<Record<TIdField, string> & { mode: AccessMode; scope: 'project' | 'global' }> {
-    const data = this.load().grants;
+    const data = this.loadCached().grants;
     const key = normalizeProjectKey(projectKey);
     if (!key) return [];
 
@@ -365,15 +486,17 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
   grant(projectKey: string, resourceId: string, mode: AccessMode): void {
     const key = normalizeProjectKey(projectKey);
     if (!key) throw new Error('projectKey must not be empty');
+    const cleanId = resourceId.trim();
+    if (!cleanId) throw new Error('resourceId must not be empty');
     const data = this.load();
     const list = Object.hasOwn(data.grants, key) ? data.grants[key]! : [];
-    const existing = list.find((g) => g[this.idField] === resourceId);
+    const existing = list.find((g) => g[this.idField] === cleanId);
     if (existing) {
       existing.mode = mode;
       existing.grantedAt = new Date().toISOString();
     } else {
       list.push({
-        [this.idField]: resourceId,
+        [this.idField]: cleanId,
         mode,
         grantedAt: new Date().toISOString(),
       } as ResourceGrantEntry<TIdField>);
@@ -398,7 +521,7 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
   check(projectKey: string, resourceId: string): AccessMode | undefined {
     const key = normalizeProjectKey(projectKey);
     if (!key) return undefined;
-    const data = this.load().grants;
+    const data = this.loadCached().grants;
 
     if (key !== GLOBAL_PROJECT_KEY) {
       // Only match project keys that explicitly configure `resourceId` so child grants for
@@ -406,7 +529,7 @@ export class ResourceGrantStore<TIdField extends string = 'resourceId'> {
       const candidateKeys = Object.keys(data).filter(
         (k) => k !== GLOBAL_PROJECT_KEY && (data[k] ?? []).some((g) => g[this.idField] === resourceId),
       );
-      const deepestKey = matchDeepestAncestorKey(candidateKeys, key);
+      const deepestKey = matchDeepestNormalizedKey(candidateKeys, key);
       if (deepestKey !== undefined) {
         const modes = (data[deepestKey] ?? []).filter((g) => g[this.idField] === resourceId).map((g) => g.mode);
         if (modes.length > 0) return modes.includes('rw') ? 'rw' : 'ro';

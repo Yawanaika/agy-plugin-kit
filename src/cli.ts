@@ -13,7 +13,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { renameWithWindowsRetry } from './io.js';
-import { isSameOrSubpath, normalizeProjectKey } from './mcp.js';
+import { isSameOrSubpath, normalizeProjectKey, resolveDefaultPluginsDir } from './mcp.js';
 
 export interface PluginCliExtraCommand {
   usage: string;
@@ -61,21 +61,51 @@ function parseOptionStrict(args: readonly string[], flag: string): { present: bo
   return { present: false };
 }
 
+function expandLeadingTilde(rawPath: string): string {
+  if (rawPath === '~') return os.homedir();
+  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+}
+
 function assertSafeTargetDir(target: string, pluginName: string, pkgRoot?: string): void {
   const resolved = path.resolve(target);
   if (path.dirname(resolved) === resolved) {
     throw new Error(`[${pluginName}] Refusing to use filesystem root as target directory: ${resolved}`);
   }
-  const normTarget = normalizeProjectKey(resolved);
+  let isSymlink = false;
+  try {
+    isSymlink = fs.lstatSync(resolved).isSymbolicLink();
+  } catch {
+    // target does not exist yet
+  }
+  let normTarget: string;
+  if (isSymlink) {
+    // Canonicalize parent + basename instead of dereferencing the symlink target itself,
+    // allowing copy installs or uninstalls over an existing `--link` symlink pointing to pkgRoot.
+    const normParent = normalizeProjectKey(path.dirname(resolved));
+    const base = path.basename(resolved);
+    const joined = normParent.endsWith('/') ? `${normParent}${base}` : `${normParent}/${base}`;
+    normTarget = process.platform === 'win32' ? joined.toLowerCase() : joined;
+  } else {
+    normTarget = normalizeProjectKey(resolved);
+  }
   const normHome = normalizeProjectKey(os.homedir());
-  if (normHome && normTarget === normHome) {
-    throw new Error(`[${pluginName}] Refusing to use home directory as target directory: ${resolved}`);
+  if (normHome && isSameOrSubpath(normHome, normTarget)) {
+    throw new Error(`[${pluginName}] Refusing to use home directory or its ancestor as target directory: ${resolved}`);
+  }
+  const normPluginsDir = normalizeProjectKey(resolveDefaultPluginsDir());
+  if (normPluginsDir && isSameOrSubpath(normPluginsDir, normTarget)) {
+    throw new Error(
+      `[${pluginName}] Refusing to use shared Antigravity plugins directory as target directory: ${resolved}`,
+    );
   }
   if (pkgRoot) {
     const normPkg = normalizeProjectKey(pkgRoot);
     if (normPkg && (isSameOrSubpath(normTarget, normPkg) || isSameOrSubpath(normPkg, normTarget))) {
       throw new Error(
-        `[${pluginName}] Refusing to install into a target that overlaps the source package directory: ${resolved}`,
+        `[${pluginName}] Refusing to use a target that overlaps the source package directory: ${resolved}`,
       );
     }
   }
@@ -189,7 +219,7 @@ export function runPluginCli(config: PluginCliConfig, argv: readonly string[] = 
       console.error(`[${config.pluginName}] ${parsed.error}`);
       process.exit(1);
     }
-    return path.resolve(parsed.value ?? defaultPluginDir);
+    return path.resolve(parsed.value ? expandLeadingTilde(parsed.value) : defaultPluginDir);
   };
 
   const printHelp = () => {
@@ -227,31 +257,26 @@ Options:
       process.exit(1);
     }
 
+    if (useLink && normalizeProjectKey(target) === normalizeProjectKey(pkgRoot)) {
+      console.log(`[${config.pluginName}] Target is already the package directory: ${target}`);
+      return;
+    }
+
+    try {
+      assertSafeTargetDir(target, config.pluginName, pkgRoot);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+
     const parentDir = path.dirname(target);
     fs.mkdirSync(parentDir, { recursive: true });
 
     if (useLink) {
-      if (normalizeProjectKey(target) === normalizeProjectKey(pkgRoot)) {
-        console.log(`[${config.pluginName}] Target is already the package directory: ${target}`);
-        return;
-      }
-      try {
-        assertSafeTargetDir(target, config.pluginName, pkgRoot);
-      } catch (err) {
-        console.error(err instanceof Error ? err.message : String(err));
-        process.exit(1);
-      }
       removeExisting(target);
       fs.symlinkSync(pkgRoot, target, process.platform === 'win32' ? 'junction' : 'dir');
       console.log(`[${config.pluginName}] Linked plugin: ${target} -> ${pkgRoot}`);
     } else {
-      try {
-        assertSafeTargetDir(target, config.pluginName, pkgRoot);
-      } catch (err) {
-        console.error(err instanceof Error ? err.message : String(err));
-        process.exit(1);
-      }
-
       const nonce = `${process.pid}-${randomBytes(4).toString('hex')}`;
       const stagingDir = path.join(parentDir, `.${config.pluginName}-staging-${nonce}`);
       const backupDir = path.join(parentDir, `.${config.pluginName}-bak-${nonce}`);
@@ -293,11 +318,23 @@ Options:
           throw swapErr;
         }
         if (hadExisting && pathExistsOrSymlink(backupDir)) {
-          removeExisting(backupDir);
+          try {
+            removeExisting(backupDir);
+          } catch (cleanupErr) {
+            console.warn(
+              `[${config.pluginName}] Warning: installed new version, but failed to clean up backup ${backupDir}: ${
+                cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+              }`,
+            );
+          }
         }
         console.log(`[${config.pluginName}] Installed plugin bundle v${version} to ${target}`);
       } catch (err) {
-        removeExisting(stagingDir);
+        try {
+          removeExisting(stagingDir);
+        } catch {
+          // ignore cleanup error so root error is never masked
+        }
         console.error(`[${config.pluginName}] Installation failed: ${err instanceof Error ? err.message : String(err)}`);
         process.exit(1);
       }
@@ -316,7 +353,7 @@ Next step:
   const cmdUninstall = (args: string[]) => {
     const target = resolveTargetArg(args);
     try {
-      assertSafeTargetDir(target, config.pluginName);
+      assertSafeTargetDir(target, config.pluginName, pkgRoot);
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
       process.exit(1);
@@ -340,8 +377,12 @@ Next step:
       } else if (stat.isDirectory()) {
         const installedPkg = path.join(target, 'package.json');
         if (fs.existsSync(installedPkg)) {
-          const meta = JSON.parse(fs.readFileSync(installedPkg, 'utf8')) as { version?: string };
-          state = `installed (v${meta.version ?? 'unknown'})`;
+          try {
+            const meta = JSON.parse(fs.readFileSync(installedPkg, 'utf8')) as { version?: string };
+            state = `installed (v${meta.version ?? 'unknown'})`;
+          } catch {
+            state = 'installed (corrupt package.json)';
+          }
         } else {
           state = 'installed (directory)';
         }
