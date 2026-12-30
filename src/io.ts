@@ -145,6 +145,13 @@ export interface AppendJsonlOptions {
 function tryAcquireSyncLock(lockPath: string, token: string, timeoutMs: number, staleMs: number): boolean {
   const deadline = Date.now() + timeoutMs;
   while (true) {
+    // Pre-check lstatSync before openSync('wx'): on Windows, CreateFileW(CREATE_NEW) follows
+    // dangling file symlinks instead of returning EEXIST.
+    try {
+      if (fs.lstatSync(lockPath).isSymbolicLink()) return false;
+    } catch (preErr) {
+      if ((preErr as NodeJS.ErrnoException)?.code !== 'ENOENT') return false;
+    }
     try {
       const fd = fs.openSync(lockPath, 'wx', FILE_MODE);
       try {
@@ -470,6 +477,16 @@ export async function withFileLock<T>(
 
   let acquired = false;
   while (!acquired) {
+    // Pre-check lstatSync before openSync('wx'): on Windows, CreateFileW(CREATE_NEW) follows
+    // dangling file symlinks instead of failing with EEXIST.
+    try {
+      const pre = fs.lstatSync(lockPath);
+      if (pre.isSymbolicLink()) {
+        throw new Error(`Refusing to use symbolic link as lock file: ${lockPath}`);
+      }
+    } catch (preErr) {
+      if ((preErr as NodeJS.ErrnoException)?.code !== 'ENOENT') throw preErr;
+    }
     try {
       const fd = fs.openSync(lockPath, 'wx', FILE_MODE);
       try {
@@ -523,6 +540,13 @@ export async function withFileLock<T>(
           const REAP_STALE_MS = 5_000;
 
           let reapAcquired = false;
+          try {
+            if (fs.lstatSync(reapLockPath).isSymbolicLink()) {
+              throw new Error(`Refusing to use symbolic link as lock file: ${reapLockPath}`);
+            }
+          } catch (reapPreErr) {
+            if ((reapPreErr as NodeJS.ErrnoException)?.code !== 'ENOENT') throw reapPreErr;
+          }
           try {
             const rfd = fs.openSync(reapLockPath, 'wx', FILE_MODE);
             try {

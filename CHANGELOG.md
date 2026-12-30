@@ -2,6 +2,11 @@
 
 All notable changes to `agy-plugin-kit` will be documented in this file.
 
+## [1.2.5] - 2026-12-30
+
+### Fixed
+- **`io`**: Pre-check `fs.lstatSync()` before `fs.openSync(..., 'wx')` in `withFileLock`, stale reaper locks, and `appendJsonl` rotation locks so Windows `CreateFileW(CREATE_NEW)` cannot follow dangling file symlinks instead of rejecting them.
+
 ## [1.2.4] - 2026-12-30
 
 ### Security & Bug Fixes
